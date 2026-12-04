@@ -4,6 +4,16 @@ This is the SDK used by
 [buzz-quizworld-recomp](https://github.com/mario910/buzz-quizworld-recomp).
 Use the exact commit pinned by that project.
 
+## v0.20.0 integration test branch
+
+The `test/upstream-v020` branch combines upstream v0.20.0 with the
+Buzz SDK. It retains the validated Buzz RSX, SPU/SPURS, event and timer
+implementations where the upstream changes cross their internal interfaces.
+The retained PPU and SPU generators preserve the source contract for Buzz's
+native adapters. Upstream PPU runtime, filesystem, platform and HLE changes
+are present alongside the retained components. The game repository's SDK
+pin continues to identify its separately validated build.
+
 ## History and compatibility baseline
 
 The fork's `master` preserves upstream history and the original Buzz development

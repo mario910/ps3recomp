@@ -604,7 +604,7 @@ static unsigned long long g_audio_underruns;
 static unsigned __stdcall audio_mix_thread_func(void* arg)
 {
     (void)arg;
-    ps3_thread_name("audio mix");
+    buzz_thread_name(GetCurrentThread(), "audio mix");
     printf("[cellAudio] Mixing thread started\n");
 
     /* The device deadline is every few ms and the guest threads keep every
@@ -779,7 +779,7 @@ static int audio_start_mix_thread(void)
 #ifdef _WIN32
     s_mix_thread = (HANDLE)_beginthreadex(NULL, 0, audio_mix_thread_func,
                                            NULL, 0, NULL);
-    if (s_mix_thread) ps3_thread_name(s_mix_thread, "cellAudio mixer");
+    if (s_mix_thread) buzz_thread_name(s_mix_thread, "cellAudio mixer");
     if (!s_mix_thread) {
         s_mix_thread_running = 0;
         return -1;

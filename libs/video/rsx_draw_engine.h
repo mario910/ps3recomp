@@ -65,14 +65,6 @@ typedef enum {
 typedef struct rsx_be_sampler_desc {
     u8  min_linear, mag_linear, mip_linear, mip_present;
     u8  wrap_s, wrap_t, wrap_r;
-    /* What the BORDER wrap returns outside 0..1, reduced to the colours
-     * every backend can express: SET_TEXTURE_BORDER_COLOR read the way the
-     * unit's format reads it (a depth format takes its depth from the low 24
-     * bits). 0 transparent black (also the old behaviour), 1 opaque black,
-     * 2 opaque white, 3 any other colour, which the backend clamps to the
-     * edge texel instead -- nearer than black for the colours seen (a video
-     * title's chroma planes border at 0x80, neutral). */
-    u8  border;
     float min_lod, max_lod;
 } rsx_be_sampler_desc;
 
@@ -94,10 +86,6 @@ typedef struct rsx_be_render_state {
     u32 rt_fp16;                    /* the target is an FP16 HDR surface */
     u32 stencil_enable, stencil_two_sided;
     u32 depth_bounds_test;          /* SET_DEPTH_BOUNDS_TEST_ENABLE */
-    /* 1: clamp the depth to [0, 1] instead of clipping at the near and far
-     * planes (SET_ZMIN_MAX_CONTROL 0x1D78: clamp set, or near/far clipping
-     * off). A backend without depth clamping draws it clipped. */
-    u32 depth_clamp;
     u32 s_func, s_func_mask, s_write_mask, s_fail, s_zfail, s_zpass;
     u32 bs_func, bs_fail, bs_zfail, bs_zpass;
 } rsx_be_render_state;
@@ -124,13 +112,8 @@ typedef struct rsx_be_render_state {
 
 /* How many distinct guest textures the engine keeps before it evicts the
  * least recently used one. Public so the eviction test can be exact about
- * where the boundary is rather than assuming a number. A title whose frame
- * binds more defines a larger cache at build time
- * (-DRSX_DRAW_ENGINE_TEXTURE_CACHE=N): past the cap every frame evicts and
- * re-decodes the textures it is about to bind again. */
-#ifndef RSX_DRAW_ENGINE_TEXTURE_CACHE
+ * where the boundary is rather than assuming a number. */
 #define RSX_DRAW_ENGINE_TEXTURE_CACHE 1024
-#endif
 
 /* ---- the backend interface ---------------------------------------------- */
 
@@ -179,11 +162,7 @@ typedef struct rsx_draw_backend {
     u32  (*depth_target_create)(void* user, u32 w, u32 h);
     void (*depth_target_release)(void* user, u32 depth);
     /* Resolve a depth target into a sampleable texture and return it; 0 when
-     * the backend cannot. The engine only asks after a depth-writing draw. The
-     * engine owns the result and releases it with texture_release once it has
-     * a newer snapshot of the same target. A backend may keep one texture per
-     * depth target and return that same handle again, refilled: the engine
-     * then keeps it and releases nothing. */
+     * the backend cannot. The engine only asks after a depth-writing draw. */
     u32  (*depth_snapshot)(void* user, u32 depth, u32 w, u32 h);
 
     /* Pipelines, from the decompilers' HLSL plus the state that selects a
@@ -228,21 +207,6 @@ typedef struct rsx_draw_backend {
      * (rsx_be_render_state.depth_bounds_test); a backend that leaves this
      * NULL draws as if the test were off. */
     void (*set_depth_bounds)(void* user, float min, float max);
-    /* Optional: the blend constant (SET_BLEND_COLOR, and _COLOR2 on a
-     * half-float target) as r, g, b, a in 0..1, called before every draw.
-     * It is what the CONSTANT_COLOR / CONSTANT_ALPHA blend factors
-     * (0x8001..0x8004) multiply by; a backend that leaves this NULL must not
-     * map those factors. */
-    void (*set_blend_color)(void* user, const float rgba[4]);
-    /* Optional. The NV4097 polygon offset for the next draw, called before
-     * every draw like the stencil reference (SET_POLY_OFFSET_{POINT,LINE,
-     * FILL}_ENABLE 0x0A60/0x0A64/0x0A68, SCALE_FACTOR 0x0A78, BIAS 0x0A7C).
-     * glPolygonOffset's terms: `slope` multiplies the primitive's maximum
-     * depth slope and `units` the smallest resolvable difference of a depth
-     * buffer of `depth_bits` bits (16 for Z16, 24 for Z24S8), so a backend
-     * whose depth format is another converts the units. Both are 0 when the
-     * offset is off. Left NULL, every draw is drawn without it. */
-    void (*set_depth_bias)(void* user, float slope, float units, u32 depth_bits);
     /* One draw. `indices` is NULL for a non-indexed one. Everything the
      * hardware has and the host does not -- quads, quad strips, fans,
      * polygons -- has already been expanded into a triangle list by the time

@@ -6,7 +6,7 @@
 #include <stdio.h>
 #ifdef _WIN32
 #include <windows.h>
-static inline void ps3_thread_name(HANDLE thread, const char* format, ...)
+static inline void buzz_thread_name(HANDLE thread, const char* format, ...)
 {
     char name[64];
     va_list args;
@@ -24,7 +24,7 @@ static inline void ps3_thread_name(HANDLE thread, const char* format, ...)
 /* POSIX: pthread_setname_np through win32_compat. Linux/Android keep only 15
  * characters, so the long runtime names are abbreviated first ("SPURS pool
  * lane 3" -> "lane3", "SPURS chain 701EB500" -> "ch 701EB500"). */
-static inline void ps3_thread_name(void* thread, const char* format, ...)
+static inline void buzz_thread_name(void* thread, const char* format, ...)
 {
     static const char* const abbreviations[][2] = {
         {"SPURS pool lane ", "lane"}, {"SPURS chain worker ", "cw"},
