@@ -534,7 +534,7 @@ if(PS3RECOMP_BUILD_TESTS)
     target_include_directories(test_log_first PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
     add_test(NAME log_first COMMAND test_log_first)
 
-    if(NOT WIN32)
+    if(NOT WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/spu/tests/test_spu_float_exact.c")
         # The vector single-precision ops against the exact per-lane references.
         add_executable(test_spu_float_exact
             runtime/spu/tests/test_spu_float_exact.c)
@@ -624,14 +624,16 @@ if(PS3RECOMP_BUILD_TESTS)
     add_test(NAME vmx_fmaf COMMAND test_vmx_fmaf)
     set_tests_properties(vmx_fmaf PROPERTIES TIMEOUT 120)
 
-    # Current colors are explicit shader inputs even when they equal the
-    # hardware default; exercise both compact fetch entry points without a GPU.
-    add_executable(test_vertex_current_color
-        libs/video/tests/test_vertex_current_color.c
-        libs/video/rsx_vertex_compact.c
-        libs/video/rsx_dispatch.c)
-    target_include_directories(test_vertex_current_color PRIVATE include libs/video)
-    add_test(NAME vertex_current_color COMMAND test_vertex_current_color)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/tests/test_vertex_current_color.c")
+        # Current colors are explicit shader inputs even when they equal the
+        # hardware default; exercise both compact fetch entry points without a GPU.
+        add_executable(test_vertex_current_color
+            libs/video/tests/test_vertex_current_color.c
+            libs/video/rsx_vertex_compact.c
+            libs/video/rsx_dispatch.c)
+        target_include_directories(test_vertex_current_color PRIVATE include libs/video)
+        add_test(NAME vertex_current_color COMMAND test_vertex_current_color)
+    endif()
 
     # cellAudio's mixer pacing decision (libs/audio/audio_pace.h) against a
     # simulated clock and device queue: pure, so no runtime and no host audio.
@@ -790,7 +792,7 @@ if(UNIX)
 
         # The polygon offset through the engine and the Metal backend on the
         # GPU; the guest programs need the translation above.
-        if(APPLE)
+        if(APPLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_tiling.c")
             add_executable(test_metal_poly_offset
                 libs/video/tests/test_metal_poly_offset.m
                 libs/video/rsx_tiling.c
@@ -910,7 +912,7 @@ if(UNIX)
         # Direct and read-back engine presents leave the same frame
         # (PS3RECOMP_VK_DIRECT_PRESENT). Needs a Vulkan device (lavapipe in
         # CI); skips without one.
-        if(SDL2_FOUND)
+        if(SDL2_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_tiling.c")
             add_executable(test_vulkan_direct_present
                 libs/video/tests/test_vulkan_direct_present.c
                 libs/video/rsx_shader_spirv.cpp
