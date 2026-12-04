@@ -24,6 +24,7 @@
 #include "hle_inflight.h"
 #include "ps3emu/ps3_ftrace.h"
 #include "ps3emu/milestone.h" /* ps3_msf -- boot milestone log */
+#include "ps3emu/ps3_ftrace.h"   /* PS3_FTRACE: spans of HLE import calls */
 #include <stdlib.h>       /* getenv */
 #include <stdint.h>
 #include <stdio.h>
@@ -61,6 +62,33 @@ static struct { uint32_t nid; hle_ctx_fn fn; const char* name; } g_ctx[HLE_CTX_C
 static uint32_t g_ctx_count = 0;
 static HleNidIndex<HLE_CTX_CAP * 2> g_ctx_index;
 
+/* NID -> handler, per calling thread. Both tables above are searched
+ * linearly, g_ctx with about a hundred entries and g_hle_nids with over a
+ * thousand, and a title calls a few imports tens of thousands of times a
+ * second: God of War HD makes ~95k HLE calls a second in gameplay, most of
+ * them cellGcmAddressToOffset and _sys_memcpy, and the two scans were most of
+ * ps3_hle_call's cost. A slot keeps the indexes and the table sizes it was
+ * filled against, so a registration made after the first call is still
+ * found. Per thread, so no slot is read half-written. */
+struct HleSlot { uint32_t nid, ctx_n, tab_n; int32_t ctx_i, tab_i; };
+static thread_local HleSlot t_hle_slot[1024];
+static const HleSlot* hle_slot(uint32_t nid)
+{
+    HleSlot* s = &t_hle_slot[(nid * 2654435761u) >> 22];
+    const uint32_t ctx_n = g_ctx_count, tab_n = g_hle_inited ? g_hle_nids.count : 0;
+    if (s->nid != nid || s->ctx_n != ctx_n || s->tab_n != tab_n || (!s->ctx_n && !s->tab_n)) {
+        s->ctx_i = s->tab_i = -1;
+        for (uint32_t i = 0; i < ctx_n; i++)
+            if (g_ctx[i].nid == nid) { s->ctx_i = (int32_t)i; break; }
+        if (s->ctx_i < 0 && tab_n) {
+            const ps3_nid_entry* e = ps3_nid_table_find(&g_hle_nids, nid);
+            if (e) s->tab_i = (int32_t)(e - g_hle_nids.entries);
+        }
+        s->nid = nid; s->ctx_n = ctx_n; s->tab_n = tab_n;
+    }
+    return s;
+}
+
 extern "C" void ps3_hle_register_ctx(uint32_t nid, const char* name, hle_ctx_fn fn)
 {
     if (g_ctx_count < HLE_CTX_CAP) {
@@ -69,6 +97,37 @@ extern "C" void ps3_hle_register_ctx(uint32_t nid, const char* name, hle_ctx_fn 
         g_ctx[g_ctx_count].name = name ? name : "?";   /* named in the milestone log */
         g_ctx_count++;
     }
+}
+
+/* Leaf imports that can finish without the dispatcher: no guest code, no
+ * change to r2, no blocking (ps3_hle_call still stores the caller's TOC slot,
+ * as the full path's guard does). The module that implements one registers a
+ * fast form beside the full handler. ps3_hle_call tries it first, and the fast form
+ * returns 0 to take the full call instead (a contended lock that has to wait,
+ * say). God of War HD takes an lwmutex about 640,000 times in one frame (its
+ * allocator, when a wave spawns), and the dispatcher's guard and bookkeeping
+ * were a large part of each. Registered at init, before guest threads run.
+ * Fast calls do not show in PS3_FTRACE. */
+typedef int (*hle_fast_fn)(ppu_context*);
+#define HLE_FAST_N 64u
+static struct { uint32_t nid; hle_fast_fn fn; } g_hle_fast[HLE_FAST_N];
+extern "C" void ps3_hle_register_fast(uint32_t nid, hle_fast_fn fn)
+{
+    const uint32_t h = (nid * 2654435761u) >> 26;
+    for (uint32_t i = 0; i < HLE_FAST_N; i++) {
+        auto& e = g_hle_fast[(h + i) & (HLE_FAST_N - 1)];
+        if (!e.fn || e.nid == nid) { e.nid = nid; e.fn = fn; return; }
+    }
+}
+static inline hle_fast_fn hle_fast(uint32_t nid)
+{
+    const uint32_t h = (nid * 2654435761u) >> 26;
+    for (uint32_t i = 0; i < HLE_FAST_N; i++) {
+        const auto& e = g_hle_fast[(h + i) & (HLE_FAST_N - 1)];
+        if (!e.fn) return nullptr;
+        if (e.nid == nid) return e.fn;
+    }
+    return nullptr;
 }
 
 /* Is this NID implemented here? Lets a host boot harness that owns its own
@@ -198,12 +257,50 @@ static void ps3_hle_unresolved(uint32_t nid, ppu_context* ctx)
     if (i == n_seen && n_seen < 512) { seen[n_seen] = nid; hits[n_seen] = 0; n_seen++; }
     uint32_t count = (i < 512) ? ++hits[i] : 0;
     (void)count;
-    if (count == 1)
+    if (count == 1) {
         fprintf(stderr, "[hle] UNRESOLVED NID 0x%08X -> faking %s "
                         "(unregistered import%s)\n",
                 nid, s_fake ? "CELL_OK" : "CELL_ERROR_ERROR",
                 s_fake ? "; PS3_HLE_UNRESOLVED=fail to find load-bearing ones"
                        : "");
+        /* The caller's signature, observed black-box: r3..r10 are arguments
+         * 1..8, and the PPC64 ELFv1 parameter save area at SP+112 carries
+         * arg9 onward -- the same ABI libs/network/sceNpScore.c documents for
+         * its ctx handlers. First hit only: one dump per distinct NID, the
+         * same visibility contract as the report above. This is what lets
+         * whoever implements the missing handler write it from an observed
+         * call rather than from anyone else's source. */
+        const uint64_t* g = ctx->gpr;
+        uint32_t sp = (uint32_t)g[1];
+        fprintf(stderr,
+                "[hle]   0x%08X tid=%-3u r3 =%016llX r4 =%016llX "
+                "r5 =%016llX r6 =%016llX\n"
+                "[hle]   0x%08X          r7 =%016llX r8 =%016llX "
+                "r9 =%016llX r10=%016llX\n"
+                "[hle]   0x%08X          sp =%016llX lr =%016llX\n",
+                nid, (unsigned)ctx->thread_id,
+                (unsigned long long)g[3], (unsigned long long)g[4],
+                (unsigned long long)g[5], (unsigned long long)g[6],
+                nid,
+                (unsigned long long)g[7], (unsigned long long)g[8],
+                (unsigned long long)g[9], (unsigned long long)g[10],
+                nid, (unsigned long long)g[1], (unsigned long long)ctx->lr);
+        if (sp) {   /* sp==0 means a synthetic context; skip the guest read */
+            fprintf(stderr,
+                    "[hle]   0x%08X          arg9=%016llX arg10=%016llX "
+                    "arg11=%016llX arg12=%016llX  @SP+112 "
+                    "(0 = unreadable)\n",
+                    nid,
+                    (unsigned long long)(((uint64_t)vm_read32((uint64_t)sp + 112) << 32) |
+                                          vm_read32((uint64_t)sp + 116)),
+                    (unsigned long long)(((uint64_t)vm_read32((uint64_t)sp + 120) << 32) |
+                                          vm_read32((uint64_t)sp + 124)),
+                    (unsigned long long)(((uint64_t)vm_read32((uint64_t)sp + 128) << 32) |
+                                          vm_read32((uint64_t)sp + 132)),
+                    (unsigned long long)(((uint64_t)vm_read32((uint64_t)sp + 136) << 32) |
+                                          vm_read32((uint64_t)sp + 140)));
+        }
+    }
 
     ctx->gpr[3] = s_fake ? 0u : (uint64_t)(uint32_t)CELL_ERROR_ERROR;
 }
@@ -262,6 +359,16 @@ extern "C" int ps3_spurs_try_busy_native(uint32_t flag)
 
 extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
 {
+    if (const hle_fast_fn f = hle_fast(nid)) {
+        /* The lifted import stub does not save r2, but its caller still runs
+         * ld r2,0x28(r1) after the call. The full path's _TocGuard writes the
+         * caller's TOC to that slot; a fast call has to as well, or a caller
+         * on a fresh stack reloads r2 = 0 and reads every TOC-relative global
+         * from the null page. */
+        const uint64_t toc = ctx->gpr[2], sp = ctx->gpr[1];
+        if (f(ctx)) { ctx->gpr[2] = toc; vm_write64(sp + 0x28, toc); return; }
+    }
+
     /* HLE_BT_EVERY=<n>: dump the calling thread's guest stack every nth HLE
      * call it makes. WAITBT_EVERY only samples threads that are blocking on an
      * event queue, which misses a thread that stops looping while it is BUSY --
@@ -762,8 +869,6 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
                 fprintf(stderr, "[TUNERFIX] sysPrxForUser 0xE0998DBF -> 0x8001112E (profiler not loaded)\n");
             return;
         }
-        static int logged = 0;
-        if (logged < 40) { fprintf(stderr, "[hle] unresolved NID 0x%08X\n", nid); logged++; }
         /* cellSaveData call-shape capture: dump r3-r10 + resolve r7/r8 as OPD
          * callbacks (statCallback/fileCallback) to learn the cellSaveDataAutoLoad2
          * protocol so it can be implemented. */
@@ -810,7 +915,12 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
               ctx->gpr[3] = 0x80010002u; /* generic failure (net unavailable) */
               return;
           } } }
-        ctx->gpr[3] = 0;   /* CELL_OK-ish so the game keeps going */
+        /* The generic fallback: distinct-once report, first-hit signature
+         * dump, and PS3_HLE_UNRESOLVED (ok|fail) honored -- i.e. the function
+         * below, which existed but was never called, so `=fail` was a no-op
+         * and the first-40 cap above hid every import past the 40th unique
+         * one (exactly what its comment says not to do). */
+        ps3_hle_unresolved(nid, ctx);
         return;
     }
     hle_note_dispatch(nid, e->name);
@@ -832,6 +942,8 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
     uint64_t r = fn(ctx->gpr[3], ctx->gpr[4], ctx->gpr[5], ctx->gpr[6],
                     ctx->gpr[7], ctx->gpr[8], ctx->gpr[9], ctx->gpr[10]);
     ctx->gpr[3] = r;   /* PPC return value */
+    { unsigned t = (unsigned)ctx->thread_id;
+      if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = nullptr; }
     /* PS3_HLE_PTRCHECK: the guest stores HLE return values as guest pointers, so
      * an HLE returning a value outside guest RAM (>= 0x10000000) that is not a
      * CELL_ERROR code (0x8001xxxx / 0x8002xxxx) is leaking a truncated HOST
@@ -846,8 +958,21 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
 
 /* Populated by the generated registration unit (gen_hle_nids.py). Weak so a
  * build without it still links (no HLE registered -> imports log + return 0). */
+#if defined(_MSC_VER)
+/* MSVC has no weak functions: /alternatename redirects references to the
+ * default only while the strong definition from the generated unit is absent
+ * -- weak semantics, and ignored when ppu_hle_nids.cpp is linked. */
+extern "C" void ppu_hle_register_all_default(void) {}
+extern "C" void ppu_hle_register_all(void);   /* generated unit; /alternatename falls back */
+#  if defined(_M_IX86)
+#    pragma comment(linker, "/alternatename:_ppu_hle_register_all=_ppu_hle_register_all_default")
+#  else
+#    pragma comment(linker, "/alternatename:ppu_hle_register_all=ppu_hle_register_all_default")
+#  endif
+#else
 extern "C" void ppu_hle_register_all(void) __attribute__((weak));
 extern "C" void ppu_hle_register_all(void) {}
+#endif
 
 extern "C" void ppu_hle_init(void)
 {

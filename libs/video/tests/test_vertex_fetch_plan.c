@@ -1,12 +1,20 @@
 /*
  * rsx_vertex_fetch_plan_prepare against the per-attribute walk it replaced.
  *
- * _prepare finds the span of ordinary per-vertex attributes (frequency 0/1)
+ * _prepare finds the span of ordinary per-vertex attributes (rsx_vertex_freq_plain)
  * once per draw instead of once per attribute. Random fetch plans -- every
  * vertex type, strides and offsets, frequency dividers in both modes, guest
  * memory that is partly unmapped, INLINE_ARRAY streams -- with random index
  * references, some past the 20-bit element wrap: every attribute's stable
- * range (base, first, last) must be what the old walk gave.
+ * range (base, first, last) must be what the old walk gave, and
+ * rsx_vertex_fetch_many must produce exactly the bytes and the result of
+ * rsx_vertex_fetch_one over the same references.
+ *
+ * Also: VERTEX_DATA_BASE_OFFSET + an array's offset wraps at 28 bits, for
+ * both the stable span and the per-element fetch.
+ *
+ * Also: frequency 1 under a modulo operation bit reads element 0 for every
+ * vertex (vertex % 1), while frequency 1 under division stays per vertex.
  *
  * Build (from the repo root):
  *   clang -std=gnu17 -O2 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video \
@@ -83,7 +91,8 @@ static void ref_prepare(rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs,
             if (element < first) first = element;
             if (element > last) last = element;
         }
-        const u64 prefix = (u64)plan->base_offset + (u64)fetch->desc.offset;
+        /* base + array offset wraps at 28 bits (rsx_dispatch.h) */
+        const u64 prefix = (plan->base_offset + fetch->desc.offset) & 0x0FFFFFFFu;
         const u64 start = prefix + (u64)first * fetch->stride;
         const u64 end = prefix + (u64)last * fetch->stride + fetch->elem_size;
         if (start > UINT_MAX || end > 0x100000000ull || end <= start || end - start > UINT_MAX)
@@ -104,6 +113,7 @@ static void random_plan(rsx_vertex_fetch_plan* plan, int use_inline,
     memset(plan, 0, sizeof *plan);
     rsx_vertex_layout_plan_init(&plan->layout, rnd() & 0xFFFFu);
     plan->base_offset = (rnd() % 4 == 0) ? rnd() % 256u : 0;
+    if (rnd() % 8 == 0) plan->base_offset += (1u + rnd() % 15u) << 28;
     plan->divider_mask = rnd() & 0xFFFFu;
     plan->guest_ptr = guest_ptr;
     u32 inline_packed = 0;
@@ -208,6 +218,9 @@ static int benchmark(void)
 
 int main(int argc,char** argv)
 {
+    test_offset_wraps_at_28_bits();
+    test_modulo_frequency_one();
+
     enum { PLANS = 6000, MAXV = 200 };
     static rsx_vertex_ref refs[MAXV];
     static u8 inl[8192];
@@ -236,6 +249,21 @@ int main(int argc,char** argv)
         rsx_vertex_fetch_plan_prepare(&plan, refs, count);
         compare_fetch(&plan,refs,count);
         ref_prepare(&ref, refs, count);
+        /* The batched fetch against one vertex at a time. */
+        {
+            static u8 one[MAXV * 256], many[MAXV * 256];
+            const u32 stride = plan.layout.stride;
+            int ok_one = 1;
+            memset(one, 0xCD, sizeof one);
+            memset(many, 0xCD, sizeof many);
+            for (u32 i = 0; i < count && ok_one; i++)
+                ok_one = rsx_vertex_fetch_one(&plan, &refs[i], one + (size_t)i * stride);
+            const int ok_many = rsx_vertex_fetch_many(&plan, refs, count, many);
+            CHECK(ok_one == ok_many, "plan %d: fetch_many %d, fetch_one %d", n, ok_many, ok_one);
+            CHECK(!ok_one || !memcmp(one, many, (size_t)count * stride),
+                  "plan %d: fetch_many vertices differ from fetch_one", n);
+            if (ok_one) fetched++;
+        }
         for (u32 at = 0; at < RSX_DSP_NUM_VERTEX_ATTR; at++) {
             CHECK(plan.attr[at].stable_base == ref.attr[at].stable_base &&
                   plan.attr[at].stable_first == ref.attr[at].stable_first &&
@@ -251,9 +279,9 @@ int main(int argc,char** argv)
         }
     }
 
-    printf("test_vertex_fetch_plan: %d plans, %d stable ranges (%d divided), %d failure(s)\n",
-           PLANS, stable, divided, fails);
-    if (stable < PLANS || divided < 100) {
+    printf("test_vertex_fetch_plan: %d plans, %d stable ranges (%d divided), %d fetched, %d failure(s)\n",
+           PLANS, stable, divided, fetched, fails);
+    if (stable < PLANS || divided < 100 || fetched < PLANS / 2) {
         printf("FAIL: too few cases exercised a path\n");
         return 1;
     }
