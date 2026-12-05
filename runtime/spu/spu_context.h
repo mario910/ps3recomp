@@ -201,7 +201,7 @@ typedef struct spu_context {
     /* Private MFC engine, published on first channel access. The context's
      * execution owner retains it until spu_mfc_release; directory lookup is
      * not needed on every DMA register write. Not a hardware/SPU-id cache. */
-    void* mfc_private;
+    void* mfc_private_reserved; /* keep the generated context layout stable */
 
     /* Program counter (local store address, 0-0x3FFFF) */
     uint32_t pc;
@@ -478,6 +478,7 @@ typedef struct spu_context {
  * the context. Pair with spu_coh_unregister before a reset or destruction. */
 void spu_mfc_release(spu_context* ctx);
 void spu_mfc_forget_range(uintptr_t lo, uintptr_t hi);
+int spu_mfc_has_engine(const spu_context* ctx);
 
 /* Effective-address window of the SPU thread group's local stores. */
 #define SPU_THREAD_EA_BASE   0xF0000000u

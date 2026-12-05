@@ -890,7 +890,7 @@ static int run_spurs_job_context(spu_lifted_entry_fn entry, int image_id,
 
     --s_job_depth;
     s_lane_ls = NULL;
-    const unsigned phase_mfc=phase_seconds && ctx->mfc_private!=NULL;
+    const unsigned phase_mfc=phase_seconds && spu_mfc_has_engine(ctx);
     const unsigned phase_atomic=phase_seconds && ctx->dbg_getllar!=0;
     spu_mfc_release(ctx);
     if (!exchange || !coh_skip || spu_coh_thread_registrations() != coh_mark)

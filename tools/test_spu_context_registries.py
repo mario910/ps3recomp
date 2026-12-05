@@ -36,7 +36,10 @@ with tempfile.TemporaryDirectory(prefix='spu-context-registry-') as tmp:
                 assert diagnostic in result.stderr, result.stderr
                 print(name + '/' + mode + ': PASS (visible allocation failure)')
             continue
-        result = subprocess.run([str(binary)], timeout=30, capture_output=True, text=True)
+        env = dict(os.environ)
+        if name == 'test_spu_mfc_shared_lookup':
+            env.update(SPU_MFC_SHARDED='0', SPU_MFC_LOOKUP_CACHE='1')
+        result = subprocess.run([str(binary)], timeout=30, capture_output=True, text=True, env=env)
         print(name + ': ' + ('PASS' if result.returncode == 0 else 'FAIL'))
         print(result.stdout.strip())
         if result.returncode:

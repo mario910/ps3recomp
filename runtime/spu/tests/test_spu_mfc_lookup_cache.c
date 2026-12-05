@@ -76,7 +76,7 @@ int main(void)
     if (cache_existing_main()) return 1;
     cache_fixture_lock = &s_mfc_claim_lock;
     const char* flag = getenv("SPU_MFC_LOOKUP_CACHE");
-    int enabled = flag && !strcmp(flag, "1");
+    int enabled = !flag || strcmp(flag, "0") != 0;
     spu_context* ctx = calloc(1, sizeof(*ctx)); CHECK(ctx != NULL);
     mfc_engine* original = mfc_for(ctx); original->tag_completed = 0x12345678;
     atomic_store(&cache_fixture_reads, 0);
@@ -117,16 +117,17 @@ int main(void)
     CHECK(s_mfc_slots == NULL);
     /* Saturation must never wrap into a generation that can bless stale TLS.
      * Once saturated, even repeated live-owner hits take the locked path. */
-    atomic_store(&s_mfc_cache_generation, UINT64_MAX - 1);
     spu_context* terminal = calloc(1, sizeof(*terminal)); CHECK(terminal != NULL);
+    uint64_t* generation = &mfc_bucket_for(terminal)->state.generation;
+    __atomic_store_n(generation, UINT64_MAX - 1, __ATOMIC_RELAXED);
     (void)mfc_for(terminal); spu_mfc_release(terminal);
-    CHECK(atomic_load(&s_mfc_cache_generation) == UINT64_MAX);
+    CHECK(__atomic_load_n(generation, __ATOMIC_RELAXED) == UINT64_MAX);
     mfc_engine* terminal_engine = mfc_for(terminal);
     atomic_store(&cache_fixture_reads, 0);
     for (unsigned i = 0; i < 100; ++i) CHECK(mfc_for(terminal) == terminal_engine);
     CHECK(atomic_load(&cache_fixture_reads) == 100);
     terminal_engine->tag_completed = 0; spu_mfc_release(terminal);
-    CHECK(atomic_load(&s_mfc_cache_generation) == UINT64_MAX);
+    CHECK(__atomic_load_n(generation, __ATOMIC_RELAXED) == UINT64_MAX);
     CHECK(mfc_for(terminal)->tag_completed == 0xFFFFFFFFu);
     spu_mfc_release(terminal); free(terminal);
     CHECK(s_mfc_slots == NULL);

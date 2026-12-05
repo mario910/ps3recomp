@@ -257,7 +257,7 @@ int main(void)
     helde[3]->queue_count = 7;
     helde[3]->tag_completed = 0;
     spu_mfc_release(held[3]);
-    CHECK(held[3]->mfc_private == NULL);
+    CHECK(!spu_mfc_has_engine(held[3]));
     mfc_engine* reusere = mfc_for(held[3]);
     CHECK(reusere->queue_count == 0);
     CHECK(reusere->tag_completed == 0xFFFFFFFFu);

@@ -368,7 +368,7 @@ typedef struct spu_mfc_slot {
 
 enum { MFC_DIRECTORY_BUCKETS = 64 };
 typedef union {
-    struct { spu_mfc_slot* slots; SRWLOCK lock; } state;
+    struct { spu_mfc_slot* slots; SRWLOCK lock; uint64_t generation; } state;
     unsigned char cache_lines[128];
 } spu_mfc_bucket;
 static _Alignas(128) spu_mfc_bucket s_mfc_directory[MFC_DIRECTORY_BUCKETS];
@@ -376,8 +376,11 @@ static _Alignas(128) spu_mfc_bucket s_mfc_directory[MFC_DIRECTORY_BUCKETS];
  * with one directory lock or disjoint context-keyed locks. Never shard engine
  * state itself: each node still belongs to exactly one virtual context. */
 static int s_mfc_sharded;
+static int s_mfc_cache_enabled;
 __attribute__((constructor)) static void mfc_directory_init(void)
 {
+    const char* cache = getenv("SPU_MFC_LOOKUP_CACHE");
+    s_mfc_cache_enabled = !cache || strcmp(cache, "0") != 0;
     const char* value = getenv("SPU_MFC_SHARDED");
     /* Default: sharded (Steam Deck ABBA: menu +2.3%, heavy views +3%; every
      * job releases and re-creates its engine, and one shared lock line was
@@ -422,10 +425,49 @@ static DWORD WINAPI spu_pcsample_thread(LPVOID p)
     }
 }
 
+/* The execution owner must stop before removal. A per-bucket generation
+ * keeps a forgotten stack owner out of the TLS cache without touching its
+ * memory, and avoids dropping unrelated buckets' cached entries. */
+static SPU_TLS struct {
+    const spu_context* ctx;
+    mfc_engine* engine;
+    uint64_t generation;
+} s_mfc_recent;
+
+static void mfc_remember(spu_mfc_bucket* directory, spu_context* ctx, mfc_engine* engine)
+{
+    if (!s_mfc_cache_enabled) return;
+    s_mfc_recent.ctx = ctx;
+    s_mfc_recent.engine = engine;
+    s_mfc_recent.generation = __atomic_load_n(&directory->state.generation, __ATOMIC_RELAXED);
+}
+
+static void mfc_invalidate(spu_mfc_bucket* directory)
+{
+    const uint64_t generation = __atomic_load_n(&directory->state.generation, __ATOMIC_RELAXED);
+    if (generation != UINT64_MAX)
+        __atomic_store_n(&directory->state.generation, generation + 1, __ATOMIC_RELEASE);
+}
+
+int spu_mfc_has_engine(const spu_context* ctx)
+{
+    spu_mfc_bucket* directory = mfc_bucket_for(ctx);
+    int found = 0;
+    AcquireSRWLockShared(&directory->state.lock);
+    for (spu_mfc_slot* slot = directory->state.slots; slot; slot = slot->next)
+        if (slot->ctx == ctx) { found = 1; break; }
+    ReleaseSRWLockShared(&directory->state.lock);
+    return found;
+}
+
 static mfc_engine* mfc_for(spu_context* ctx)
 {
-    mfc_engine* cached = (mfc_engine*)__atomic_load_n(&ctx->mfc_private, __ATOMIC_ACQUIRE);
-    if (cached) return cached;
+    spu_mfc_bucket* directory = mfc_bucket_for(ctx);
+    if (s_mfc_cache_enabled && s_mfc_recent.ctx == ctx) {
+        const uint64_t generation = __atomic_load_n(&directory->state.generation, __ATOMIC_ACQUIRE);
+        if (generation != UINT64_MAX && generation == s_mfc_recent.generation)
+            return s_mfc_recent.engine;
+    }
     /* Parse this optional diagnostic once, including the disabled case. It
      * used to enter the CRT environment lock at every MFC channel access. */
     { static volatile LONG initialized = 0;
@@ -434,11 +476,10 @@ static mfc_engine* mfc_for(spu_context* ctx)
           if (e) CreateThread(NULL, 0, spu_pcsample_thread,
                               (LPVOID)(uintptr_t)(atoi(e) * 1000), 0, NULL);
       } }
-    spu_mfc_bucket* directory=mfc_bucket_for(ctx);
     AcquireSRWLockShared(&directory->state.lock);
     for (spu_mfc_slot* slot = directory->state.slots; slot; slot = slot->next) {
         if (slot->ctx == ctx) {
-            __atomic_store_n(&ctx->mfc_private, (void*)&slot->mfc, __ATOMIC_RELEASE);
+            mfc_remember(directory, ctx, &slot->mfc);
             ReleaseSRWLockShared(&directory->state.lock);
             return &slot->mfc;
         }
@@ -450,7 +491,7 @@ static mfc_engine* mfc_for(spu_context* ctx)
     AcquireSRWLockExclusive(&directory->state.lock);
     for (spu_mfc_slot* slot = directory->state.slots; slot; slot = slot->next) {
         if (slot->ctx == ctx) {
-            __atomic_store_n(&ctx->mfc_private, (void*)&slot->mfc, __ATOMIC_RELEASE);
+            mfc_remember(directory, ctx, &slot->mfc);
             ReleaseSRWLockExclusive(&directory->state.lock);
             return &slot->mfc;
         }
@@ -465,7 +506,7 @@ static mfc_engine* mfc_for(spu_context* ctx)
     mfc_engine_init(&slot->mfc);
     slot->next = directory->state.slots;
     directory->state.slots = slot;
-    __atomic_store_n(&ctx->mfc_private, (void*)&slot->mfc, __ATOMIC_RELEASE);
+    mfc_remember(directory, ctx, &slot->mfc);
     ReleaseSRWLockExclusive(&directory->state.lock);
     return &slot->mfc;
 }
@@ -475,11 +516,11 @@ void spu_mfc_release(spu_context* ctx)
     if (!ctx) return;
     spu_mfc_bucket* directory=mfc_bucket_for(ctx);
     AcquireSRWLockExclusive(&directory->state.lock);
-    __atomic_store_n(&ctx->mfc_private, (void*)0, __ATOMIC_RELEASE);
     for (spu_mfc_slot** link = &directory->state.slots; *link; link = &(*link)->next) {
         if ((*link)->ctx != ctx) continue;
         spu_mfc_slot* slot = *link;
         *link = slot->next;
+        mfc_invalidate(directory);
         free(slot);
         break;
     }
@@ -501,6 +542,7 @@ void spu_mfc_forget_range(uintptr_t lo, uintptr_t hi)
         uintptr_t owner = (uintptr_t)slot->ctx;
         if (owner >= lo && owner < hi) {
             *link = slot->next;
+            mfc_invalidate(directory);
             free(slot);
         } else {
             link = &slot->next;
