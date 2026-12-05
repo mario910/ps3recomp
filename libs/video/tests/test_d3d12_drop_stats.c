@@ -18,6 +18,11 @@ u32 cellGcmResolveOffset(u32 offset) { (void)offset; no_guest("offset"); return 
 u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; (void)offset; no_guest("located offset"); return 0; }
 u32 cellGcmResolveIO(u32 offset) { (void)offset; no_guest("IO offset"); return 0; }
 int cellGcmOffsetIsDisplay(u32 offset) { (void)offset; no_guest("display offset"); return 0; }
+int cellGcmTextureIsDisplay(u32 offset, u32 address, u32 width, u32 height, u32 pitch)
+{
+    (void)offset; (void)address; (void)width; (void)height; (void)pitch;
+    no_guest("display texture"); return 0;
+}
 u32 rsx_find_vram_upload(u32 size) { (void)size; no_guest("vram upload"); return 0; }
 void rsx_reset_upload_claims(void) { no_guest("upload claims"); }
 u32 gcm_io_offset_to_ea(u32 offset) { (void)offset; no_guest("IO map"); return 0; }

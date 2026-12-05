@@ -10,8 +10,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ["libs/video/tests/test_d3d12_drop_stats.c"] + ["libs/video/" + n + ".c" for n in (
     "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
-    "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling", "rsx_texture_pack")]
-SOURCES += ["libs/system/host_controls.c"]
+    "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling", "rsx_texture_pack", "rsx_host_window")]
+SOURCES += ["libs/system/host_controls.c", "libs/system/host_overlay.c"]
 
 
 def main():

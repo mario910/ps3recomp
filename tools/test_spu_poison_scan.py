@@ -24,7 +24,7 @@ class PoisonScanTests(unittest.TestCase):
                '-I', str(ROOT / 'runtime/spu'), '-I', str(ROOT / 'runtime/platform'),
                str(ROOT / 'runtime/spu/tests/test_spu_poison_scan.c'),
                str(ROOT / 'runtime/platform/win32_compat.c'), '-o', str(cls.exe)]
-        subprocess.run(cmd, check=True, capture_output=True, text=True)
+        subprocess.run(cmd, check=True)
 
     def run_mode(self, mode, watch):
         env = {k: v for k, v in os.environ.items() if not k.startswith(('SPU_', 'YDKJ_', 'LBP_'))}

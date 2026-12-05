@@ -18,6 +18,8 @@ int g_cri_video_dma;
 uint32_t g_spu_image_src_ea, g_spu_image_ls_start, g_spu_image_span;
 uint32_t g_barrier_sync_watch;
 void (*g_spu_put_hook)(uint32_t, uint32_t);
+void (*g_spu_put_notify)(uint32_t, uint32_t);
+void (*g_spu_dma_observer)(spu_context*, uint32_t, uint32_t, uint32_t, uint32_t, const void*);
 void* volatile g_sn_defer_ctx;
 volatile unsigned g_sn_defer;
 unsigned long long ps3_ms_now(void) { return 0; }
@@ -26,6 +28,7 @@ unsigned* spu_ls_watch_list(int* n) { *n = 0; return NULL; }
 void spu_overlay_note_get(spu_context* c, uint32_t ea, const uint8_t* p, uint32_t n)
 { (void)c; (void)ea; (void)p; (void)n; }
 int spu_coh_is_reserved(uint32_t ea) { (void)ea; return 0; }
+int spu_coh_span_reserved(uint32_t first, uint32_t last) { (void)first; (void)last; return 0; }
 void spu_coh_notify_write(uint32_t ea) { (void)ea; }
 void spu_coh_notify_write_except(uint32_t ea, const void* c) { (void)ea; (void)c; }
 void spu_lockline_lock(void) {}

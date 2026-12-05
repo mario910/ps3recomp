@@ -636,11 +636,12 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
          * peer that must WRITE the line waits for it (canersaka ticks the
          * GETLLAR fast+slow paths for exactly this reason). */
         yz_lockstep_tick(ctx);
-        spu_lockline_lock();
-        /* Tell the PPU store paths this line is live, so a store into it goes
-         * through the lock and raises SPU_EVENT_LR here instead of landing
-         * unannounced. Nothing else about this transaction changes. */
-        spu_coh_reserve(spu_coh_holderless() ? NULL : ctx, ea);
+        const int holderless = spu_coh_holderless();
+        const int llar_fast = !holderless && spu_coh_reserve_fast(ctx, ea);
+        if (!llar_fast) {
+            spu_lockline_lock();
+            spu_coh_reserve(holderless ? NULL : ctx, ea);
+        }
 
         /* ONE read of guest memory, then the snapshot from that copy.
          *
@@ -674,7 +675,11 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
         /* MFC_RdAtomicStat after a GETLLAR reads 4 (GETLLAR complete), not 0:
          * Havok's SPU allocator (GH3 collide task, LS 0xA66C) re-issues the
          * GETLLAR until that bit is set, and spun forever on 0. PUTLLUC is 2. */
-        ctx->resv_ea = ea; ctx->resv_valid = 1; ctx->atomic_stat = 4;
+        if (!llar_fast) {
+            ctx->resv_ea = ea;
+            ctx->resv_valid = 1;
+        }
+        ctx->atomic_stat = 4;
         if (g_spu_dma_observer) g_spu_dma_observer(ctx, 3, lsa, ea, MFC_ATOMIC_LINE, ls);
         ctx->dbg_getllar++;
         /* A GETLLAR re-issued millions of times on one line is an SPU spin-wait
@@ -690,7 +695,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
                       ctx->image_id, (unsigned)(ctx->pc & SPU_LS_MASK), ctx->gpr[0]._u32[0] & SPU_LS_MASK, ea,
                       m[0],m[1],m[2],m[3], m[4],m[5],m[6],m[7], m[8],m[9],m[10],m[11], m[12],m[13],m[14],m[15]);
           } }
-        spu_lockline_unlock();
+        if (!llar_fast) spu_lockline_unlock();
         /* SPU_LLARWATCH=<hex EA>: every GETLLAR of that line, with the LSA it
          * used and the first word as it lands in BOTH places.
          *
@@ -928,7 +933,7 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
          * long-missing producer for event_status (previously only ever cleared
          * via WrEventAck -> RdEventStat waits could never complete). */
         if (channel == MFC_WrTagUpdate && v != 0 && (ctx->event_mask & 0x1u)) {
-            ctx->event_status |= 0x1u;
+            SPU_EVENT_SET(ctx, 0x1u);
             spu_ch_wake(ctx);
         }
         return;
@@ -976,16 +981,11 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
                              ctx->dec_base_ns = spu_host_ns();              break;
     case SPU_WrEventMask:    ctx->event_mask = v;                           break; /* WrEventMask */
     case SPU_WrEventAck:
-        /* Under the lock-line lock, because every producer of the LR bit sets
-         * it under that lock: the PPU coherent store, and a peer SPU's PUTLLC,
-         * PUTLLUC or plain PUT. A bare read-modify-write here can read
-         * event_status, have a concurrent |= SPU_EVENT_LR land in between, and
-         * write the stale value back. The edge is then gone, and an SPU that
-         * has just acknowledged the events it read goes back to sleep believing
-         * it still holds a reservation it has already lost, which is the parked
-         * SPURS kernel this whole mechanism exists to wake. */
+        /* A resumed DMA list runs inline and can stall again before the
+         * handler acknowledges the preceding stall event. Preserve that event
+         * while any DMA list remains parked. */
         spu_lockline_lock();
-        ctx->event_status &= ~v;
+        SPU_EVENT_CLEAR(ctx, ctx->list_stall_stat ? v & ~0x2u : v);
         spu_lockline_unlock();
         break;
     case SPU_WrSRR0:         ctx->srr0 = v & (SPU_LS_MASK & ~3u);           break;
@@ -1073,7 +1073,7 @@ static void spu_resv_lost_poll(spu_context* ctx)
     if (!vm_base || ctx->resv_ea == 0) return;
     if (memcmp(vm_base + ctx->resv_ea, ctx->resv_line, 128) != 0) {
         ctx->resv_valid = 0;
-        ctx->event_status |= 0x400u;
+        SPU_EVENT_SET(ctx, 0x400u);
     }
 }
 
