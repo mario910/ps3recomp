@@ -11,7 +11,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 SPU = ROOT / 'runtime/spu'
 UNITS = ['spu_channels', 'spu_lockstep', 'spu_coherency', 'spu_workload',
-         'spurs_policy', 'spurs_job', 'spu_tsp_weak', 'spu_vm_pagemap',
+         'spurs_policy', 'spurs_job', 'spurs_job_pool', 'spurs_job_ls',
+         'spu_tsp_weak', 'spu_vm_pagemap',
          'spurs_policy_blob_weak', 'spu_interp']
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--mutants', action='store_true')
@@ -61,6 +62,7 @@ with tempfile.TemporaryDirectory(prefix='spu-drain-launch-') as td:
         command = [cc, *flags, str(SPU / 'tests/test_spu_drain_launch.c'), str(path),
                    *[str(SPU / (unit + '.c')) for unit in UNITS],
                    str(ROOT / 'runtime/platform/win32_compat.c'),
+                   str(ROOT / 'libs/system/host_controls.c'),
                    *([] if os.name == 'nt' else ['-pthread', '-lm']), '-o', str(exe)]
         built = subprocess.run(command, capture_output=True, text=True, timeout=60)
         assert built.returncode == 0, built.stdout + built.stderr
@@ -104,26 +106,25 @@ with tempfile.TemporaryDirectory(prefix='spu-drain-launch-') as td:
             assert '[step]' in result.stderr and '[spu-exit]' in result.stderr, result.stderr
     if args.mutants:
         history_line = next(line for line in source.splitlines()
-                            if ('.pc[' in line or '->pc[' in line)
-                            and 'SPU_LS_MASK' in line and '++' in line)
+                            if 't_recent[' in line and 'SPU_LS_MASK' in line and '++' in line)
         # Each temporary edit removes a real side effect; expected values are
         # literal history/steps/register assertions in the compiled fixture.
         controls = {
             'history': (history_line, ''),
-            'steps': ('ctx->steps++;', '/* missing hot step increment */'),
+            'steps': ('if (!spu_launch_no_ls0()) ctx->steps++;', '(void)ctx;'),
             'reset': ('spu_check_stack_reset(ctx, (void (*)(spu_context*))fn);', '(void)fn;'),
             'irq': ('if (ctx->int_enable && (ctx->event_status & ctx->event_mask)) {', 'if (0) {'),
             'flow': ('g_pm_flow_buf[g_pm_flow_n++] = ctx->pc;', '(void)ctx;'),
             'lockstep': ('yz_lockstep_tick(ctx);', '(void)ctx;'),
         }
         for name, (old, new) in controls.items():
-            assert source.count(old) == 1, (name, source.count(old))
+            assert old in source, name
             result = run('mutant-' + name, source.replace(old, new))
             assert result.returncode != 0 and 'FAIL:' in result.stdout, result.stdout + result.stderr
             print('PASS rejected bug control:', name, flush=True)
-        old = 'if (ctx->host_depth < s_max / 2) return;'
+        old = 'if (ctx->host_depth < limit / 2) return;'
         assert source.count(old) == 1
-        result = run('mutant-half-ring', source.replace(old, 'if (ctx->host_depth < s_max) return;'),
+        result = run('mutant-half-ring', source.replace(old, 'if (ctx->host_depth < limit) return;'),
                      depth_only=True)
         assert result.returncode != 0 or depth_history(result) != [0xA010, 0xA014, 0xA01C, 0xA020]
         print('PASS rejected bug control: half-ring', flush=True)

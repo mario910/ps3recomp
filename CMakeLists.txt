@@ -697,6 +697,12 @@ if(PS3RECOMP_BUILD_TESTS)
             add_test(NAME rsx_immediate_vertices
                 COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_rsx_immediate_vertices.py")
+            add_test(NAME spu_drain_launch
+                COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_spu_drain_launch.py")
+            add_test(NAME spu_put_watch
+                COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_spu_put_watch.py")
             add_test(NAME spu_channel_semantics
                 COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_spu_channel_semantics.py")

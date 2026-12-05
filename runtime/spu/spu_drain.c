@@ -373,6 +373,9 @@ void spu_depth_guard(spu_context* ctx)
         g_spu_depth_guard_limit = e ? (uint32_t)strtoul(e, 0, 0) : 2000u;
     }
 
+    const uint32_t limit = g_spu_depth_guard_limit;
+    if (ctx->host_depth < limit / 2) return;
+
     /* Ring of recent drain sites. When the depth trips, the useful question is
      * not "where are we" but "what cycle got us here" -- one pc names a point,
      * a ring names the loop. */
@@ -384,7 +387,7 @@ void spu_depth_guard(spu_context* ctx)
     s_ring[s_n % RING] = ((uint32_t)ctx->pc & SPU_LS_MASK);
     s_n++;
 
-    if (ctx->host_depth < g_spu_depth_guard_limit) return;
+    if (ctx->host_depth < limit) return;
     static int s_reported = 0;
     if (s_reported < 1) {   /* one report: five SPU threads all trip together */
         s_reported++;
@@ -501,6 +504,11 @@ void spu_drain_step_hooks(spu_context* ctx, void* fn)
     spu_step_hooks(ctx, fn);
 }
 
+void spu_drain_hop(spu_context* ctx, void (*fn)(spu_context*))
+{
+    spu_step_hooks(ctx, (void*)fn);
+}
+
 void spu_drain_call(spu_context* ctx, uint32_t return_pc)
 {
     spu_depth_guard(ctx);
@@ -559,8 +567,13 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
         }
         {
             uint32_t pc = ctx->pc & SPU_LS_MASK;
-            spu_drain_fn fn = ctx->resident_ovl ? spu_lookup(pc, ctx->resident_ovl) : 0;
-            if (!fn) fn = spu_lookup(pc, ctx->image_id);
+            const int owner = spu_resident_code_owner(ctx, pc);
+            spu_drain_fn fn = owner ? spu_lookup(pc, owner) : 0;
+            if (!owner) {
+                if (ctx->resident_task) fn = spu_lookup(pc, ctx->resident_task);
+                if (!fn && ctx->resident_ovl) fn = spu_lookup(pc, ctx->resident_ovl);
+                if (!fn) fn = spu_lookup(pc, ctx->image_id);
+            }
             if (fn) {
                 { static int _n = 0; if (PS3_LOG_FIRST(_n, 8))
                     fprintf(stderr, "[spu] drain-resume return_pc=0x%05X at lifted entry 0x%05X img=%d depth=%d ovl=%d\n",

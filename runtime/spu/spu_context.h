@@ -916,6 +916,17 @@ void yz_lockstep_tick(spu_context* ctx);             /* round-robin token gate *
 void spu_task_launch_check(spu_context* ctx, void* fn); /* SPURS task-launch    */
 /* Complete ordered hop; the launch-only ABI above does not tick lockstep. */
 void spu_drain_hop(spu_context* ctx, void (*fn)(spu_context*));
+
+/* An installed span owns its LS range even if it has no lifted entry at pc. */
+static inline int spu_resident_code_owner(const spu_context* ctx, uint32_t pc)
+{
+    for (unsigned slot = 0; slot < 4; ++slot) {
+        if (ctx->resident_code[slot].image_id && pc >= ctx->resident_code[slot].lsa &&
+            pc - ctx->resident_code[slot].lsa < ctx->resident_code[slot].size)
+            return ctx->resident_code[slot].image_id;
+    }
+    return 0;
+}
 extern unsigned g_spu_stack_reset_count; /* read-only outside registration */
 static inline int spu_stack_reset_needed(const spu_context* ctx)
 {

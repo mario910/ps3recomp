@@ -29,7 +29,7 @@ class SpuPutWatchTests(unittest.TestCase):
                str(ROOT / 'runtime/platform/win32_compat.c'), '-o', str(cls.exe)]
         if os.name != 'nt':
             cmd.insert(1, '-pthread')
-        subprocess.run(cmd, check=True, capture_output=True, text=True)
+        subprocess.run(cmd, check=True)
 
     def run_fixture(self, watch):
         env = {k: v for k, v in os.environ.items() if not k.startswith(('SPU_', 'PS3RECOMP_SPU_'))}
