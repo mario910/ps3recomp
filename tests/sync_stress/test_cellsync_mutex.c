@@ -4,6 +4,7 @@
  *
  * Links libs/sync/cellSync.c only; the SPU lock-line hooks it calls around
  * the shared word are stubbed. */
+#include "../ppu_wake_fixture.h"
 #include "libs/sync/cellSync.h"
 #include <stdint.h>
 #include <stdio.h>

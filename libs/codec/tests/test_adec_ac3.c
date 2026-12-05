@@ -14,6 +14,7 @@
  *                        be caught.
  * The AC3 files are CBR 448 kb/s at 48 kHz, so every frame (= AU) is 1792 bytes (gen_adec_media.cmake).
  */
+#include "../../../tests/ppu_wake_fixture.h"
 #include "../cellAdec.c"
 #ifdef PS3RECOMP_FFMPEG_RUNTIME
 #include "../ffmpeg_runtime.c"

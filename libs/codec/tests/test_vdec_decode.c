@@ -30,6 +30,7 @@
  *                          held until EndSeq.
  * CODEC: avc | mpeg2.
  */
+#include "../../../tests/ppu_wake_fixture.h"
 #include "../cellVdec.c"
 #include "../vdec_ffmpeg.c"
 #include "../ffmpeg_runtime.c"
