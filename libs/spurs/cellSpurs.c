@@ -2866,6 +2866,7 @@ static struct {
     int at_stop;
     u8 spu_num;
 } s_jobchains[MAX_JOBCHAINS];
+static SRWLOCK s_jobchains_state_lock = SRWLOCK_INIT;
 
 void buzz_spurs_debug_snapshot(void)
 {
@@ -3941,9 +3942,9 @@ static void jc_execute(int slot, int native_abi, int first_pass)
  * dropped on the assumption that the walk in progress would see the new
  * commands -- true until the walker has read the END it stops on: from there
  * to clearing `running`, a list linked over that END and Run was lost. So the
- * walker clears `kicked` before each pass and, after clearing `running`, walks
- * again if a Run arrived meanwhile (unless that Run already started a walker of
- * its own). A pass that finds the same END just stops again. */
+ * walker consumes a queued Run before releasing the slot. Holding the state
+ * lock across that decision prevents Join from seeing an idle chain between
+ * pending passes. A pass that finds the same END just stops again. */
 static DWORD WINAPI jc_thread(LPVOID p)
 {
     int slot = (int)(intptr_t)p;
@@ -3962,16 +3963,14 @@ static DWORD WINAPI jc_thread(LPVOID p)
         spurs_job_set_spu_num(s_jobchains[slot].spu_num);
     }
     for (int first_pass = 1;; first_pass = 0) {
-        _InterlockedExchange(&s_jobchains[slot].kick_pending, 0);
         if (!native_abi && _InterlockedExchange(&s_jobchains[slot].restart, 0))
             jc_save_position(slot, 0, 0, 0, 0);
         jc_execute(slot, native_abi, first_pass);
-        /* Read pending without clearing it: if another Run claimed the
-         * walker slot, that worker owns the signal. */
-        _InterlockedExchange(&s_jobchains[slot].running, 0);
-        if (!__atomic_load_n(&s_jobchains[slot].kick_pending, __ATOMIC_ACQUIRE) ||
-            _InterlockedCompareExchange(&s_jobchains[slot].running, 1, 0) != 0)
-            break;
+        AcquireSRWLockExclusive(&s_jobchains_state_lock);
+        const int run_again = _InterlockedExchange(&s_jobchains[slot].kick_pending, 0) != 0;
+        if (!run_again) _InterlockedExchange(&s_jobchains[slot].running, 0);
+        ReleaseSRWLockExclusive(&s_jobchains_state_lock);
+        if (!run_again) break;
     }
     /* Tell the application the chain is done. Without this the walk finishes
      * in silence and a thread waiting on the attached queue never runs again. */
@@ -4008,7 +4007,7 @@ static s32 jc_start(u64 jc_ea, const char* who)
             jc_dump_commands(who, s_jobchains[i].entry_ea, 16);
         }
         if (s_off || !s_jobchains[i].entry_ea) return CELL_OK;
-        _InterlockedExchange(&s_jobchains[i].kick_pending, 1);
+        AcquireSRWLockExclusive(&s_jobchains_state_lock);
         /* A busy walker takes up the pending Run without starting twice. */
         if (_InterlockedCompareExchange(&s_jobchains[i].running, 1, 0) == 0) {
             _InterlockedExchange(&s_jobchains[i].shutdown_requested, 0);
@@ -4021,7 +4020,10 @@ static s32 jc_start(u64 jc_ea, const char* who)
                 if (th) { ps3_set_thread_name(th, "SPURS chain %08X", s_jobchains[i].jc_ea); CloseHandle(th); }
                 else _InterlockedExchange(&s_jobchains[i].running, 0);
             }
+        } else {
+            _InterlockedExchange(&s_jobchains[i].kick_pending, 1);
         }
+        ReleaseSRWLockExclusive(&s_jobchains_state_lock);
         return CELL_OK;
     }
     printf("[cellSpurs] %s(jc=0x%08X) -- UNKNOWN chain (no Create seen)\n", who, (u32)jc_ea);
@@ -4078,13 +4080,15 @@ s32 cellSpursShutdownJobChain(u64 jc_ea)
     if (PS3_LOG_FIRST(_n, 8)) printf("[cellSpurs] ShutdownJobChain(jc=0x%08X)\n", (u32)jc_ea);
     for (int i = 0; i < MAX_JOBCHAINS; i++) {
         if (s_jobchains[i].jc_ea == (u32)jc_ea) {
+            AcquireSRWLockExclusive(&s_jobchains_state_lock);
+            _InterlockedExchange(&s_jobchains[i].kick_pending, 0);
             if (jc_native_abi_enabled()) {
                 _InterlockedExchange(&s_jobchains[i].running, 0);
             } else {
-                _InterlockedExchange(&s_jobchains[i].kick_pending, 0);
                 _InterlockedExchange(&s_jobchains[i].restart, 1);
                 _InterlockedExchange(&s_jobchains[i].shutdown_requested, 1);
             }
+            ReleaseSRWLockExclusive(&s_jobchains_state_lock);
             return CELL_OK;
         }
     }

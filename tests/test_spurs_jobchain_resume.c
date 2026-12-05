@@ -201,6 +201,20 @@ int main(void)
     quiet();
     expect(8, 3, "Run after Join"); expect(9, 1, "Run after Join");
 
+    /* Join must cover a pass queued while the previous pass is at END. */
+    LIST_OF(9, 10);
+    assert(cellSpursCreateJobChain(SPURS, CHAIN, LIST(9), 256, 16, 0, 1, 0) == CELL_OK);
+    hold_end();
+    assert(cellSpursRunJobChain(CHAIN) == CELL_OK);
+    wait_held();
+    LIST_OF(10, 11);
+    vm_write64(LIST(9) + 8, NEXT(LIST(10)));
+    assert(cellSpursRunJobChain(CHAIN) == CELL_OK);
+    unhold();
+    assert(cellSpursJoinJobChain(CHAIN) == CELL_OK);
+    expect(11, 1, "Join waited for the pending pass");
+    quiet();
+
     if (failed) return 1;
     free(vm_base);
     puts("PASS: job chain resumes at the END it stopped on; no Run lost while a walk finishes; "
