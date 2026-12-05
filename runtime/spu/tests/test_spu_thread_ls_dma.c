@@ -36,7 +36,7 @@ static const uint8_t k_spu0[16] = { 0xA0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
 static const uint8_t k_spu1[16] = { 0xB1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
 static spu_context* g_spu0;
 static spu_context* g_other;
-static int g_rc_peer_get, g_rc_self_get, g_rc_put;
+static int g_rc_peer_get, g_rc_self_get, g_rc_put, g_lean_alias_rejected;
 static uint8_t g_got_peer[16], g_got_self[16];
 
 /* SPU 0: leaves a record in its own local store. */
@@ -55,7 +55,11 @@ static void spu1_entry(spu_context* ctx)
     memcpy(&ctx->ls[PEER_LSA], k_spu1, sizeof k_spu1);
     g_rc_peer_get = mfc_do_transfer(ctx, LOCAL_LSA, 0xF0000000u + PEER_LSA, 16, MFC_GET_CMD);
     memcpy(g_got_peer, &ctx->ls[LOCAL_LSA], 16);
-    g_rc_self_get = mfc_do_transfer(ctx, LOCAL_LSA, 0xF0100000u + PEER_LSA, 16, MFC_GET_CMD);
+    ctx->mfc_lsa = LOCAL_LSA;
+    ctx->mfc_eal = 0xF0100000u + PEER_LSA;
+    ctx->mfc_size = 16;
+    g_lean_alias_rejected = mfc_submit_lean(mfc_for(ctx), ctx, MFC_GET_CMD) == 0;
+    g_rc_self_get = mfc_do_transfer(ctx, LOCAL_LSA, ctx->mfc_eal, 16, MFC_GET_CMD);
     memcpy(g_got_self, &ctx->ls[LOCAL_LSA], 16);
     g_rc_put = mfc_do_transfer(ctx, PEER_LSA, 0xF0000000u + PUT_LSA, 16, MFC_PUT_CMD);
 }
@@ -92,12 +96,21 @@ int main(void)
 {
     printf("SPU thread local-store DMA window\n");
 
+    /* A committed-page hint must not turn a peer LS alias into guest RAM.
+     * Seed both entries so Linux exercises the same lean GET decision. */
+    extern uint8_t g_vm_page_bitmap[65536 / 8];
+    const uint32_t peer_page = (SPU_THREAD_EA_BASE + PEER_LSA) >> 16;
+    const uint32_t self_page = peer_page + (SPU_THREAD_EA_STRIDE >> 16);
+    g_vm_page_bitmap[peer_page >> 3] |= (uint8_t)(1u << (peer_page & 7));
+    g_vm_page_bitmap[self_page >> 3] |= (uint8_t)(1u << (self_page & 7));
+
     spu_run_policy_module(spu0_entry, 1, k_pm, sizeof k_pm, 0, 0, SPURS_EA, 0);
     spu_run_policy_module(spu1_entry, 1, k_pm, sizeof k_pm, 0, 0, SPURS_EA, 1);
 
     CHECK(g_spu0 != NULL);
     CHECK(g_rc_peer_get == 0);
     CHECK(memcmp(g_got_peer, k_spu0, 16) == 0);        /* SPU 0's local store, not guest memory */
+    CHECK(g_lean_alias_rejected);
     CHECK(g_rc_self_get == 0);
     CHECK(memcmp(g_got_self, k_spu1, 16) == 0);        /* its own SPU number reaches itself */
     CHECK(g_rc_put == 0);
