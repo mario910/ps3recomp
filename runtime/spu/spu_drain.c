@@ -6,6 +6,7 @@
  * functions (not macros) means the SPU_DRAIN/SPU_RET call sites are already in
  * place -- later milestones only replace the bodies. */
 #include "spu_context.h"
+#include "spu_interp.h"
 #include <setjmp.h>
 
 /* See spu_context.h `irq_frame`. */
@@ -333,14 +334,48 @@ void (*spu_take_interrupt(spu_context* ctx,
     return spu_indirect_branch;
 }
 
+void spu_irqwait_diag(spu_context* ctx)
+{
+    if (g_spu_irqwait_diag < 0) {
+        const char* e = getenv("SPU_IRQWAIT_DIAG");
+        g_spu_irqwait_diag = (e && *e && *e != '0') ? 1 : 0;
+    }
+    if (!g_spu_irqwait_diag) return;
+    static _Thread_local unsigned long long s_n = 0;
+    static int s_printed = 0;
+    if ((++s_n & ((1ull << 22) - 1)) != 0 || s_printed >= 24) return;
+    s_printed++;
+    static long s_ls = -2;
+    if (s_ls == -2) {
+        const char* e = getenv("SPU_IRQWAIT_LS");
+        s_ls = e && *e ? (long)(strtoul(e, NULL, 16) & (SPU_LS_SIZE - 16) & ~0xFul) : -1;
+    }
+    char extra[64] = "";
+    if (s_ls >= 0) {
+        const uint8_t* p = ctx->ls + s_ls;
+        snprintf(extra, sizeof extra, " LS[%05lX]=%02X%02X%02X%02X %02X%02X%02X%02X "
+                 "%02X%02X%02X%02X %02X%02X%02X%02X", s_ls,
+                 p[0],p[1],p[2],p[3], p[4],p[5],p[6],p[7],
+                 p[8],p[9],p[10],p[11], p[12],p[13],p[14],p[15]);
+    }
+    fprintf(stderr, "[irq-wait] img=%d pc=0x%05X dispatches=%llu status=0x%X mask=0x%X "
+            "list_stall_mask=0x%X list_stall_stat=0x%X%s\n",
+            ctx->image_id, (unsigned)(ctx->pc & SPU_LS_MASK), s_n, ctx->event_status,
+            ctx->event_mask, ctx->list_stall_mask, ctx->list_stall_stat, extra);
+    fflush(stderr);
+}
+
+uint32_t g_spu_depth_guard_limit;
 /* See the declaration in spu_context.h. */
 void spu_depth_guard(spu_context* ctx)
 {
-    static uint32_t s_max = 0;
-    if (!s_max) {
+    if (!g_spu_depth_guard_limit) {
         const char* e = getenv("SPU_HOST_DEPTH_MAX");
-        s_max = e ? (uint32_t)strtoul(e, 0, 0) : 2000u;
+        g_spu_depth_guard_limit = e ? (uint32_t)strtoul(e, 0, 0) : 2000u;
     }
+
+    const uint32_t limit = g_spu_depth_guard_limit;
+    if (ctx->host_depth < limit / 2) return;
 
     /* Ring of recent drain sites. When the depth trips, the useful question is
      * not "where are we" but "what cycle got us here" -- one pc names a point,
@@ -353,7 +388,7 @@ void spu_depth_guard(spu_context* ctx)
     s_ring[s_n % RING] = ((uint32_t)ctx->pc & SPU_LS_MASK);
     s_n++;
 
-    if (ctx->host_depth < s_max) return;
+    if (ctx->host_depth < limit) return;
     static int s_reported = 0;
     if (s_reported < 1) {   /* one report: five SPU threads all trip together */
         s_reported++;
@@ -436,6 +471,20 @@ int spu_fast_lift_allowed(void)
            (g_spu_tailret >= 0 ? g_spu_tailret : spu_tailret_enabled()) == 0;
 }
 
+volatile int g_spu_direct = -1;
+
+void spu_direct_init(void)
+{
+    if (__atomic_load_n(&g_spu_direct, __ATOMIC_RELAXED) >= 0) return;
+    int enabled = 0;
+#ifdef SPU_DIRECT_TAILCALLS
+    const char* setting = getenv("PS3_SPU_DIRECT");
+    enabled = !(setting && !strcmp(setting, "0")) && spu_fast_lift_allowed() &&
+              !getenv("SPU_LOCKSTEP") && !getenv("SPU_PCHIST") && !getenv("SPURS_PM_FLOW");
+#endif
+    __atomic_store_n(&g_spu_direct, enabled, __ATOMIC_RELAXED);
+}
+
 /* spu_direct_hops.h: 1 once the startup-configured part of these hooks is
  * known to reduce to ctx->steps++, 0 if not (or SPU_DIRECT_HOPS=0). Lifted
  * code keeps returning here until then. */
@@ -470,8 +519,14 @@ void spu_drain_step_hooks(spu_context* ctx, void* fn)
     spu_step_hooks(ctx, fn);
 }
 
+void spu_drain_hop(spu_context* ctx, void (*fn)(spu_context*))
+{
+    spu_step_hooks(ctx, (void*)fn);
+}
+
 void spu_drain_call(spu_context* ctx, uint32_t return_pc)
 {
+    if (__atomic_load_n(&g_spu_direct, __ATOMIC_RELAXED) < 0) spu_direct_init();
     spu_depth_guard(ctx);
     /* The frame an interrupt taken in THIS loop returns to. It stays armed
      * after the handler's first host function returns -- the handler keeps
@@ -528,8 +583,7 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
         }
         {
             uint32_t pc = ctx->pc & SPU_LS_MASK;
-            spu_drain_fn fn = ctx->resident_ovl ? spu_lookup(pc, ctx->resident_ovl) : 0;
-            if (!fn) fn = spu_lookup(pc, ctx->image_id);
+            spu_drain_fn fn = (spu_drain_fn)spu_lifted_lookup(ctx, pc);
             if (fn) {
                 { static int _n = 0; if (PS3_LOG_FIRST(_n, 8))
                     fprintf(stderr, "[spu] drain-resume return_pc=0x%05X at lifted entry 0x%05X img=%d depth=%d ovl=%d\n",

@@ -340,8 +340,8 @@ int spurs_job_pool_run_sequence(uint32_t instance, unsigned nspus, unsigned work
             HANDLE thread = CreateThread(NULL, 1024 * 1024, job_worker,
                                           (LPVOID)(uintptr_t)(n + 1), 0, NULL);
             if (!thread) break;
-            if (n < workers) ps3_thread_name(thread, "SPURS pool lane %u", n + 1);
-            else ps3_thread_name(thread, "SPURS pool helper %u", n + 1 - workers);
+            if (n < workers) ps3_set_thread_name(thread, "SPURS pool lane %u", n + 1);
+            else ps3_set_thread_name(thread, "SPURS pool helper %u", n + 1 - workers);
             pool.threads[pool.thread_count++] = thread;
         }
         if (pool.thread_count < workers) pool.workers = pool.thread_count;

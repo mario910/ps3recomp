@@ -65,6 +65,14 @@ typedef enum {
 typedef struct rsx_be_sampler_desc {
     u8  min_linear, mag_linear, mip_linear, mip_present;
     u8  wrap_s, wrap_t, wrap_r;
+    /* What the BORDER wrap returns outside 0..1, reduced to the colours
+     * every backend can express: SET_TEXTURE_BORDER_COLOR read the way the
+     * unit's format reads it (a depth format takes its depth from the low 24
+     * bits). 0 transparent black (also the old behaviour), 1 opaque black,
+     * 2 opaque white, 3 any other colour, which the backend clamps to the
+     * edge texel instead -- nearer than black for the colours seen (a video
+     * title's chroma planes border at 0x80, neutral). */
+    u8  border;
     float min_lod, max_lod;
 } rsx_be_sampler_desc;
 
@@ -268,6 +276,11 @@ typedef struct rsx_draw_backend {
      * the whole target is cleared, which wipes the cells drawn before. */
     void (*clear_color_rect)(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
                              const float rgba[4]);
+#ifdef __APPLE__
+    void (*clear_depth_stencil_rect)(void* user, u32 depth, u32 flags,
+                                     float depth_value, u8 stencil,
+                                     u32 x, u32 y, u32 w, u32 h);
+#endif
 
     /* Optional. The w x h corner of a depth target as the R,G,B,A texture a
      * linear A8R8G8B8 unit decodes from its Z24S8 bytes in guest memory:

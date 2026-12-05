@@ -122,7 +122,16 @@ static void guest_clock_store(int64_t v){InterlockedExchange64(&s_guest_clock,v)
 #include <time.h>
 static int64_t s_guest_clock;
 static pthread_mutex_t s_pause_lock=PTHREAD_MUTEX_INITIALIZER;
-static int64_t host_counter(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (int64_t)t.tv_sec*1000000000ll+t.tv_nsec;}
+static int64_t host_counter(void)
+{
+#ifdef __APPLE__
+    return (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000000ll + t.tv_nsec;
+#endif
+}
 static int64_t host_counter_ms(void){return 1000000;}
 static int64_t guest_clock_load(void){return __atomic_load_n(&s_guest_clock,__ATOMIC_ACQUIRE);}
 static void guest_clock_store(int64_t v){__atomic_store_n(&s_guest_clock,v,__ATOMIC_RELEASE);}

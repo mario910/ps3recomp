@@ -12,7 +12,7 @@ if os.name == 'nt':
 root = Path(__file__).resolve().parents[1]
 spu = root / 'runtime/spu'
 common = ['spu_drain.c', 'spu_lockstep.c', 'spu_coherency.c', 'spu_workload.c',
-          'spurs_policy.c', 'spurs_job.c', 'spurs_job_ls.c', 'spu_tsp_weak.c', 'spu_vm_pagemap.c',
+          'spurs_policy.c', 'spurs_job.c', 'spurs_job_pool.c', 'spurs_job_ls.c', 'spu_tsp_weak.c', 'spu_vm_pagemap.c',
           'spurs_policy_blob_weak.c', 'spu_interp.c']
 failed = []
 with tempfile.TemporaryDirectory(prefix='spu-context-registry-') as tmp:
@@ -36,7 +36,10 @@ with tempfile.TemporaryDirectory(prefix='spu-context-registry-') as tmp:
                 assert diagnostic in result.stderr, result.stderr
                 print(name + '/' + mode + ': PASS (visible allocation failure)')
             continue
-        result = subprocess.run([str(binary)], timeout=30, capture_output=True, text=True)
+        env = dict(os.environ)
+        if name == 'test_spu_mfc_shared_lookup':
+            env.update(SPU_MFC_SHARDED='0', SPU_MFC_LOOKUP_CACHE='1')
+        result = subprocess.run([str(binary)], timeout=30, capture_output=True, text=True, env=env)
         print(name + ': ' + ('PASS' if result.returncode == 0 else 'FAIL'))
         print(result.stdout.strip())
         if result.returncode:

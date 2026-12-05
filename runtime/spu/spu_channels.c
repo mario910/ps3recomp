@@ -16,6 +16,8 @@
 #include "spu_coherency.h" /* lock-line lock + PPU-write coherence bitmap */
 #include "spu_helpers.h"   /* spu_splat_u32 / spu_ls_read128 (SMC microstep) */
 #include "spu_lockstep.h"
+#include <stdatomic.h>
+#include "spu_overlay_residency.h"
 #include "spu_interp.h"    /* spu_lifted_fn / spu_lifted_lookup -- defined below */
 #include "ps3emu/ps3_ftrace.h"
 #include <stdint.h>
@@ -221,10 +223,56 @@ void spu_stop(spu_context* ctx)
 
 SPU_THREAD_LOCAL unsigned g_spu_run_serial;
 
+/* Raw SPUs stop through the run thread's halt landing pad. */
+static void spu_honour_stop_request(spu_context* ctx)
+{
+    if (!__atomic_load_n(&ctx->stop_request, __ATOMIC_ACQUIRE)) return;
+    ctx->status = SPU_STATUS_STOPPED;
+    spu_halt(ctx);
+}
+
+/* SPU_FLOAT_RZ=1: SPU code runs with FPCR at round toward zero with flush-to-zero, so the
+ * single-precision helpers take their native form (spu_helpers.h, spu__nv_rz). The mode is set
+ * on entry to spu_run_with_halt and the caller's FPCR is put back on the way out: a run can
+ * happen synchronously on a PPU thread (a workload dispatched from the PPU caller), whose
+ * lifted floating point must keep round to nearest with denormals. Double precision restores
+ * the default around itself inside a run. arm64 only; elsewhere the exact forms always run.
+ * Returns the FPCR to restore, or ~0 when nothing was changed. */
+static uint64_t spu_float_mode_enter(void)
+{
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_NATIVE_RTZ)
+    static int s_on = -1;
+    int on = __atomic_load_n(&s_on, __ATOMIC_RELAXED);
+    if (on < 0) {
+        const char* e = getenv("SPU_FLOAT_RZ");
+        on = e && e[0] == '1' && !e[1];
+        __atomic_store_n(&s_on, on, __ATOMIC_RELAXED);
+    }
+    if (!on) return ~0ull;
+    uint64_t v;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(v));
+    if (v == SPU_FPCR_RZFZ) return ~0ull;   /* nested run: the outer one restores */
+    __asm__ volatile("msr fpcr, %0" :: "r"((uint64_t)SPU_FPCR_RZFZ));
+    return v;
+#else
+    return ~0ull;
+#endif
+}
+static void spu_float_mode_leave(uint64_t outer)
+{
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_NATIVE_RTZ)
+    if (outer != ~0ull) __asm__ volatile("msr fpcr, %0" :: "r"(outer));
+#else
+    (void)outer;
+#endif
+}
+
 /* Run a lifted SPU entry with a halt landing pad. Returns 1 if the job halted
  * (via spu_halt), 0 if it returned normally. */
 int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
 {
+    if (__atomic_load_n(&g_spu_direct, __ATOMIC_RELAXED) < 0) spu_direct_init();
+    const uint64_t fpcr_outer = spu_float_mode_enter();
     int halted = 0;
     /* Job-args probe: image-1 (the WWS job binary) entries arrive at the crt
      * with r3/r4 zeroed in SOME runs while the jm2 runner sets them -- count
@@ -275,6 +323,8 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
         /* A one-way guest stack reset invalidates every lifted host caller.
          * Re-enter its target with the same guest state on the driver stack. */
         ctx->host_depth = 0;
+        ctx->irq_frame = 0;
+        ctx->drain_ret_pc = 0;
         g_spu_trampoline_fn = 0;
         spu_indirect_branch(ctx);
         SPU_DRAIN(ctx);
@@ -300,6 +350,7 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
     yz_lockstep_unregister(ctx);   /* leave the ring; hand the token onward */
     s_spu_halt_armed = outer_armed;
     if (outer_armed) memcpy(s_spu_halt_env, outer_env, sizeof(jmp_buf));
+    spu_float_mode_leave(fpcr_outer);
     return halted;
 }
 
@@ -319,7 +370,7 @@ typedef struct spu_mfc_slot {
 
 enum { MFC_DIRECTORY_BUCKETS = 64 };
 typedef union {
-    struct { spu_mfc_slot* slots; SRWLOCK lock; } state;
+    struct { spu_mfc_slot* slots; SRWLOCK lock; uint64_t generation; } state;
     unsigned char cache_lines[128];
 } spu_mfc_bucket;
 static _Alignas(128) spu_mfc_bucket s_mfc_directory[MFC_DIRECTORY_BUCKETS];
@@ -327,8 +378,11 @@ static _Alignas(128) spu_mfc_bucket s_mfc_directory[MFC_DIRECTORY_BUCKETS];
  * with one directory lock or disjoint context-keyed locks. Never shard engine
  * state itself: each node still belongs to exactly one virtual context. */
 static int s_mfc_sharded;
+static int s_mfc_cache_enabled;
 __attribute__((constructor)) static void mfc_directory_init(void)
 {
+    const char* cache = getenv("SPU_MFC_LOOKUP_CACHE");
+    s_mfc_cache_enabled = !cache || strcmp(cache, "0") != 0;
     const char* value = getenv("SPU_MFC_SHARDED");
     /* Default: sharded (Steam Deck ABBA: menu +2.3%, heavy views +3%; every
      * job releases and re-creates its engine, and one shared lock line was
@@ -373,10 +427,49 @@ static DWORD WINAPI spu_pcsample_thread(LPVOID p)
     }
 }
 
+/* The execution owner must stop before removal. A per-bucket generation
+ * keeps a forgotten stack owner out of the TLS cache without touching its
+ * memory, and avoids dropping unrelated buckets' cached entries. */
+static SPU_TLS struct {
+    const spu_context* ctx;
+    mfc_engine* engine;
+    uint64_t generation;
+} s_mfc_recent;
+
+static void mfc_remember(spu_mfc_bucket* directory, spu_context* ctx, mfc_engine* engine)
+{
+    if (!s_mfc_cache_enabled) return;
+    s_mfc_recent.ctx = ctx;
+    s_mfc_recent.engine = engine;
+    s_mfc_recent.generation = __atomic_load_n(&directory->state.generation, __ATOMIC_RELAXED);
+}
+
+static void mfc_invalidate(spu_mfc_bucket* directory)
+{
+    const uint64_t generation = __atomic_load_n(&directory->state.generation, __ATOMIC_RELAXED);
+    if (generation != UINT64_MAX)
+        __atomic_store_n(&directory->state.generation, generation + 1, __ATOMIC_RELEASE);
+}
+
+int spu_mfc_has_engine(const spu_context* ctx)
+{
+    spu_mfc_bucket* directory = mfc_bucket_for(ctx);
+    int found = 0;
+    AcquireSRWLockShared(&directory->state.lock);
+    for (spu_mfc_slot* slot = directory->state.slots; slot; slot = slot->next)
+        if (slot->ctx == ctx) { found = 1; break; }
+    ReleaseSRWLockShared(&directory->state.lock);
+    return found;
+}
+
 static mfc_engine* mfc_for(spu_context* ctx)
 {
-    mfc_engine* cached = (mfc_engine*)__atomic_load_n(&ctx->mfc_private, __ATOMIC_ACQUIRE);
-    if (cached) return cached;
+    spu_mfc_bucket* directory = mfc_bucket_for(ctx);
+    if (s_mfc_cache_enabled && s_mfc_recent.ctx == ctx) {
+        const uint64_t generation = __atomic_load_n(&directory->state.generation, __ATOMIC_ACQUIRE);
+        if (generation != UINT64_MAX && generation == s_mfc_recent.generation)
+            return s_mfc_recent.engine;
+    }
     /* Parse this optional diagnostic once, including the disabled case. It
      * used to enter the CRT environment lock at every MFC channel access. */
     { static volatile LONG initialized = 0;
@@ -385,11 +478,10 @@ static mfc_engine* mfc_for(spu_context* ctx)
           if (e) CreateThread(NULL, 0, spu_pcsample_thread,
                               (LPVOID)(uintptr_t)(atoi(e) * 1000), 0, NULL);
       } }
-    spu_mfc_bucket* directory=mfc_bucket_for(ctx);
     AcquireSRWLockShared(&directory->state.lock);
     for (spu_mfc_slot* slot = directory->state.slots; slot; slot = slot->next) {
         if (slot->ctx == ctx) {
-            __atomic_store_n(&ctx->mfc_private, (void*)&slot->mfc, __ATOMIC_RELEASE);
+            mfc_remember(directory, ctx, &slot->mfc);
             ReleaseSRWLockShared(&directory->state.lock);
             return &slot->mfc;
         }
@@ -401,7 +493,7 @@ static mfc_engine* mfc_for(spu_context* ctx)
     AcquireSRWLockExclusive(&directory->state.lock);
     for (spu_mfc_slot* slot = directory->state.slots; slot; slot = slot->next) {
         if (slot->ctx == ctx) {
-            __atomic_store_n(&ctx->mfc_private, (void*)&slot->mfc, __ATOMIC_RELEASE);
+            mfc_remember(directory, ctx, &slot->mfc);
             ReleaseSRWLockExclusive(&directory->state.lock);
             return &slot->mfc;
         }
@@ -416,7 +508,7 @@ static mfc_engine* mfc_for(spu_context* ctx)
     mfc_engine_init(&slot->mfc);
     slot->next = directory->state.slots;
     directory->state.slots = slot;
-    __atomic_store_n(&ctx->mfc_private, (void*)&slot->mfc, __ATOMIC_RELEASE);
+    mfc_remember(directory, ctx, &slot->mfc);
     ReleaseSRWLockExclusive(&directory->state.lock);
     return &slot->mfc;
 }
@@ -426,11 +518,11 @@ void spu_mfc_release(spu_context* ctx)
     if (!ctx) return;
     spu_mfc_bucket* directory=mfc_bucket_for(ctx);
     AcquireSRWLockExclusive(&directory->state.lock);
-    __atomic_store_n(&ctx->mfc_private, (void*)0, __ATOMIC_RELEASE);
     for (spu_mfc_slot** link = &directory->state.slots; *link; link = &(*link)->next) {
         if ((*link)->ctx != ctx) continue;
         spu_mfc_slot* slot = *link;
         *link = slot->next;
+        mfc_invalidate(directory);
         free(slot);
         break;
     }
@@ -452,6 +544,7 @@ void spu_mfc_forget_range(uintptr_t lo, uintptr_t hi)
         uintptr_t owner = (uintptr_t)slot->ctx;
         if (owner >= lo && owner < hi) {
             *link = slot->next;
+            mfc_invalidate(directory);
             free(slot);
         } else {
             link = &slot->next;
@@ -511,7 +604,8 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
         return 0;
 
     uint32_t ea  = ctx->mfc_eal & ~(uint32_t)(MFC_ATOMIC_LINE - 1);
-    uint32_t lsa = ctx->mfc_lsa & SPU_LS_MASK;
+    /* Atomic DMA ignores the low seven bits of both addresses. */
+    uint32_t lsa = ctx->mfc_lsa & SPU_LS_MASK & ~(uint32_t)(MFC_ATOMIC_LINE - 1);
     uint8_t* ls  = &ctx->ls[lsa];
     uint8_t* mem = vm_base + ea;
 
@@ -635,11 +729,12 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
          * peer that must WRITE the line waits for it (canersaka ticks the
          * GETLLAR fast+slow paths for exactly this reason). */
         yz_lockstep_tick(ctx);
-        spu_lockline_lock();
-        /* Tell the PPU store paths this line is live, so a store into it goes
-         * through the lock and raises SPU_EVENT_LR here instead of landing
-         * unannounced. Nothing else about this transaction changes. */
-        spu_coh_reserve(spu_coh_holderless() ? NULL : ctx, ea);
+        const int holderless = spu_coh_holderless();
+        const int llar_fast = !holderless && spu_coh_reserve_fast(ctx, ea);
+        if (!llar_fast) {
+            spu_lockline_lock();
+            spu_coh_reserve(holderless ? NULL : ctx, ea);
+        }
 
         /* ONE read of guest memory, then the snapshot from that copy.
          *
@@ -673,7 +768,11 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
         /* MFC_RdAtomicStat after a GETLLAR reads 4 (GETLLAR complete), not 0:
          * Havok's SPU allocator (GH3 collide task, LS 0xA66C) re-issues the
          * GETLLAR until that bit is set, and spun forever on 0. PUTLLUC is 2. */
-        ctx->resv_ea = ea; ctx->resv_valid = 1; ctx->atomic_stat = 4;
+        if (!llar_fast) {
+            ctx->resv_ea = ea;
+            ctx->resv_valid = 1;
+        }
+        ctx->atomic_stat = 4;
         if (g_spu_dma_observer) g_spu_dma_observer(ctx, 3, lsa, ea, MFC_ATOMIC_LINE, ls);
         ctx->dbg_getllar++;
         /* A GETLLAR re-issued millions of times on one line is an SPU spin-wait
@@ -689,7 +788,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
                       ctx->image_id, (unsigned)(ctx->pc & SPU_LS_MASK), ctx->gpr[0]._u32[0] & SPU_LS_MASK, ea,
                       m[0],m[1],m[2],m[3], m[4],m[5],m[6],m[7], m[8],m[9],m[10],m[11], m[12],m[13],m[14],m[15]);
           } }
-        spu_lockline_unlock();
+        if (!llar_fast) spu_lockline_unlock();
         /* SPU_LLARWATCH=<hex EA>: every GETLLAR of that line, with the LSA it
          * used and the first word as it lands in BOTH places.
          *
@@ -842,6 +941,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
                       ctx->atomic_stat ? "FAIL" : "OK",
                       ctx->gpr[0]._u32[0] & SPU_LS_MASK, ea); }
         ctx->resv_valid = 0;                           /* reservation consumed */
+        if (ctx->coh_live_counted) spu_coh_live_end(ctx);
         if (g_spu_dma_observer)
             g_spu_dma_observer(ctx, ctx->atomic_stat == 0 ? 4 : 5, lsa, ea, MFC_ATOMIC_LINE, ls);
         spu_lockline_unlock();
@@ -864,6 +964,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
          * has already overwritten. */
         spu_coh_notify_write(ea);
         ctx->resv_valid = 0; ctx->atomic_stat = 2;   /* PUTLLUC complete */
+        if (ctx->coh_live_counted) spu_coh_live_end(ctx);
         if (g_spu_dma_observer) g_spu_dma_observer(ctx, 6, lsa, ea, MFC_ATOMIC_LINE, ls);
         spu_lockline_unlock();
         spu_taskset_line_committed(ea & ~127u);
@@ -927,7 +1028,7 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
          * long-missing producer for event_status (previously only ever cleared
          * via WrEventAck -> RdEventStat waits could never complete). */
         if (channel == MFC_WrTagUpdate && v != 0 && (ctx->event_mask & 0x1u)) {
-            ctx->event_status |= 0x1u;
+            SPU_EVENT_SET(ctx, 0x1u);
             spu_ch_wake(ctx);
         }
         return;
@@ -944,8 +1045,10 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
          * by paths that do not wake a stalled writer. A raw SPU's local store
          * is the guest window, not its own buffer. */
         if (ctx->ls != ctx->ls_store)
-            while (ctx->ch_out_mbox.count >= SPU_MBOX_DEPTH && ctx->status != SPU_STATUS_STOPPED)
+            while (ctx->ch_out_mbox.count >= SPU_MBOX_DEPTH && ctx->status != SPU_STATUS_STOPPED) {
+                spu_honour_stop_request(ctx);
                 Sleep(0);
+            }
         spu_channel_write(&ctx->ch_out_mbox, v);
         /* SPU_DBG_MBOX=1: depth after the write. The image-1 SPUs publish their
          * LS work buffer here (LS 0x11D4) and then poll it, and the guest sets
@@ -975,19 +1078,14 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
                              ctx->dec_base_ns = spu_host_ns();              break;
     case SPU_WrEventMask:    ctx->event_mask = v;                           break; /* WrEventMask */
     case SPU_WrEventAck:
-        /* Under the lock-line lock, because every producer of the LR bit sets
-         * it under that lock: the PPU coherent store, and a peer SPU's PUTLLC,
-         * PUTLLUC or plain PUT. A bare read-modify-write here can read
-         * event_status, have a concurrent |= SPU_EVENT_LR land in between, and
-         * write the stale value back. The edge is then gone, and an SPU that
-         * has just acknowledged the events it read goes back to sleep believing
-         * it still holds a reservation it has already lost, which is the parked
-         * SPURS kernel this whole mechanism exists to wake. */
+        /* A resumed DMA list runs inline and can stall again before the
+         * handler acknowledges the preceding stall event. Preserve that event
+         * while any DMA list remains parked. */
         spu_lockline_lock();
-        ctx->event_status &= ~v;
+        SPU_EVENT_CLEAR(ctx, ctx->list_stall_stat ? v & ~0x2u : v);
         spu_lockline_unlock();
         break;
-    case SPU_WrSRR0:         ctx->srr0 = v;                                 break;
+    case SPU_WrSRR0:         ctx->srr0 = v & (SPU_LS_MASK & ~3u);           break;
     default:
         /* Unknown / unhandled channel write -- ignore (matches a no-op SPU). */
         break;
@@ -1072,7 +1170,7 @@ static void spu_resv_lost_poll(spu_context* ctx)
     if (!vm_base || ctx->resv_ea == 0) return;
     if (memcmp(vm_base + ctx->resv_ea, ctx->resv_line, 128) != 0) {
         ctx->resv_valid = 0;
-        ctx->event_status |= 0x400u;
+        SPU_EVENT_SET(ctx, 0x400u);
     }
 }
 
@@ -1093,6 +1191,10 @@ static int spu_ch_ready(spu_context* ctx, uint32_t channel)
 void spu_ch_wake(spu_context* ctx)
 {
     if (!ctx) return;
+    /* Order the wake after the reader enters the wait or sees the data.
+     * The producer publishes the channel state before calling here. */
+    AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
+    ReleaseSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
     WakeAllConditionVariable((CONDITION_VARIABLE*)&ctx->ch_wait_cv);
 }
 
@@ -1132,9 +1234,11 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
     yz_lockstep_block_begin(ctx);          /* release the run token before the OS wait */
     {
         unsigned long long start = GetTickCount64(), next_hb = 2000;
-        while (!spu_ch_ready(ctx, channel)) {
+        while (!spu_ch_ready(ctx, channel) &&
+               !__atomic_load_n(&ctx->stop_request, __ATOMIC_ACQUIRE)) {
             AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
-            if (!spu_ch_ready(ctx, channel))
+            if (!spu_ch_ready(ctx, channel) &&
+                !__atomic_load_n(&ctx->stop_request, __ATOMIC_ACQUIRE))
                 SleepConditionVariableSRW((CONDITION_VARIABLE*)&ctx->ch_wait_cv,
                                           (SRWLOCK*)&ctx->ch_wait_lock, 10, 0);
             ReleaseSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
@@ -1151,6 +1255,7 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
     }
     yz_lockstep_block_end(ctx);            /* rejoin the rotation, reacquire the token */
     if (ft_t0) spu_ft_wait_span(ctx, channel, ft_t0);
+    spu_honour_stop_request(ctx);
     ctx->status = SPU_STATUS_RUNNING;
 }
 
@@ -1159,6 +1264,7 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
  * ===========================================================================*/
 u128 spu_rdch(spu_context* ctx, uint32_t channel)
 {
+    spu_honour_stop_request(ctx);
     { static int s_c = -1; if (s_c < 0) { const char* e = getenv("SPU_CHHIST"); s_c = e ? (atoi(e) > 0 ? atoi(e) : 2000) : 0; }
       if (s_c) { static unsigned long long r[128]; static unsigned long long n;
           r[channel & 127]++;
@@ -1234,7 +1340,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
         break;
     }
     case SPU_RdEventMask:   v = ctx->event_mask;                        break;
-    case SPU_RdEventStat:   spu_resv_lost_poll(ctx); v = ctx->event_status; break;
+    case SPU_RdEventStat:   spu_resv_lost_poll(ctx); v = ctx->event_status & ctx->event_mask; break;
     /* CBEA 9.8: numeric bit 0 is interrupt-enable, independent of run status.
      * This runtime models nonisolated SPUs, so the isolation bit stays clear. */
     case SPU_RdMachStat:    v = ctx->int_enable & 1u; break;
@@ -1251,6 +1357,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
  * ===========================================================================*/
 uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
 {
+    spu_honour_stop_request(ctx);
     /* SPU_WHOPOLLS=<n>: rchcnt/park accounting PER SPU, printed every n calls
      * with the pc each SPU is sitting at.
      *
@@ -1660,13 +1767,136 @@ int spu_have_function(uint32_t addr)
     return spu_image_of_function(addr) >= 0;
 }
 
-/* The pure interpreter's fast-path "is this LSA already lifted?" probe
- * (spu_interp.c, rejoin path). It IS the registry lookup, so overlay eviction and
- * self-modifying-code invalidation are honored automatically. Lived in
- * spu_fn_registry.c before the registry was consolidated into this TU. */
+static int spu_overlay_resident_verified(spu_context* ctx, unsigned slot);
+
+/* Resolve resident code before task, overlay, or base-image functions. A
+ * rejected verified load still owns the address and must run interpreted. */
+static spu_lifted_fn spu_lifted_lookup_full(const spu_context* ctx, uint32_t lsa, int* reloc)
+{
+    if (!ctx) return (spu_lifted_fn)spu_lookup(lsa, 0);
+    for (unsigned slot = 0; slot < 4; ++slot) {
+        if (!ctx->resident_code[slot].image_id || lsa < ctx->resident_code[slot].lsa ||
+            lsa - ctx->resident_code[slot].lsa >= ctx->resident_code[slot].size)
+            continue;
+        if (ctx->resident_code[slot].verify_state &&
+            !spu_overlay_resident_verified((spu_context*)ctx, slot)) return NULL;
+        const uint32_t canon = ctx->resident_code[slot].canon;
+        if (!canon) return (spu_lifted_fn)spu_lookup(lsa, ctx->resident_code[slot].image_id);
+        const uint32_t base = ctx->resident_code[slot].lsa;
+        spu_fn fn = spu_lookup(lsa - base + canon, ctx->resident_code[slot].image_id);
+        if (fn) {
+            ((spu_context*)ctx)->reloc_delta = (int32_t)(base - canon);
+            if (reloc) *reloc = 1;
+        }
+        return (spu_lifted_fn)fn;
+    }
+    spu_fn fn = ctx->resident_task ? spu_lookup(lsa, ctx->resident_task) : NULL;
+    if (!fn && ctx->resident_ovl) fn = spu_lookup(lsa, ctx->resident_ovl);
+    if (!fn) fn = spu_lookup(lsa, ctx->image_id);
+    return (spu_lifted_fn)fn;
+}
+
+/* ---- Dispatch cache (on by default; SPU_DISPATCH_CACHE=0 turns it off) -----
+ * Indirect dispatch and interpreter rejoin resolve the same few targets
+ * millions of times a second, and each resolution re-derives ownership: the
+ * resident code slots (verifying a pending load), then the task, overlay and
+ * primary registries, each a hash-chain walk. The answer changes only when one
+ * of its inputs does, so remember it per host thread, keyed by everything the
+ * resolver reads:
+ *  - the target and the context's image, resident overlay and resident task;
+ *  - the registry, by its append-only count (any registration drops every
+ *    entry);
+ *  - the context's resident code slots, by dcache_residency, which
+ *    spu_overlay_note_get (their only runtime writer) bumps on every change;
+ *  - the context's lifetime, by dcache_id: a context re-initialised at the
+ *    same address starts with id 0 and takes a fresh one.
+ * A verified slot is not re-compared, as without the cache (verify once per
+ * load); a store by SPU code into a verified span is not tracked, the same as
+ * there. Misses (NULL) are not cached, so a rejected or unlifted target is
+ * resolved every time, as before. SPU_DISPATCH_CACHE=shadow runs the full
+ * resolver on every hit, counts disagreements and returns its answer. */
+typedef struct {
+    spu_lifted_fn fn;
+    uint32_t id, lsa, rgen, residency;
+    int image, ovl, task;
+    /* A relocatable resolution also sets ctx->reloc_delta, which a hit must
+     * repeat: residency fixes the placement, so the delta is part of the answer. */
+    int reloc;
+    int32_t reloc_delta;
+} spu_dcache_ent;
+#define SPU_DCACHE_ENTRIES 512u
+static SPU_TLS spu_dcache_ent t_dcache[SPU_DCACHE_ENTRIES];
+static uint32_t s_dcache_next_id;
+static unsigned long long s_dcache_hits, s_dcache_misses, s_dcache_shadow_bad;
+static int spu_dcache_mode(void)   /* 0 off, 1 on, 2 shadow */
+{
+    static int s_mode = -1;
+    int m = __atomic_load_n(&s_mode, __ATOMIC_RELAXED);
+    if (m < 0) {
+        const char* e = getenv("SPU_DISPATCH_CACHE");
+        m = !e ? 1 : (!strcmp(e, "0") || !strcmp(e, "off")) ? 0 : !strcmp(e, "shadow") ? 2 : 1;
+        __atomic_store_n(&s_mode, m, __ATOMIC_RELAXED);
+    }
+    return m;
+}
+static void spu_dcache_shadow_stats(void)
+{
+    const unsigned long long n = __atomic_load_n(&s_dcache_hits, __ATOMIC_RELAXED) +
+                                 __atomic_load_n(&s_dcache_misses, __ATOMIC_RELAXED);
+    if (n && (n & ((1ull << 24) - 1)) == 0)
+        fprintf(stderr, "[spu-dcache] hits=%llu misses=%llu shadow_mismatches=%llu\n",
+                __atomic_load_n(&s_dcache_hits, __ATOMIC_RELAXED),
+                __atomic_load_n(&s_dcache_misses, __ATOMIC_RELAXED),
+                __atomic_load_n(&s_dcache_shadow_bad, __ATOMIC_RELAXED));
+}
 spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
 {
-    return (spu_lifted_fn)spu_lookup(lsa, ctx ? ctx->image_id : 0);
+    const int mode = spu_dcache_mode();
+    if (!mode || !ctx) return spu_lifted_lookup_full(ctx, lsa, NULL);
+    spu_context* c = (spu_context*)ctx;
+    uint32_t id = c->dcache_id;
+    if (!id) {
+        do id = __atomic_add_fetch(&s_dcache_next_id, 1, __ATOMIC_RELAXED); while (!id);
+        c->dcache_id = id;
+    }
+    /* Read before the resolver walks the registry: an entry is never keyed by
+     * a count newer than the registry it saw. */
+    const uint32_t rgen = __atomic_load_n(&s_registry_gen, __ATOMIC_ACQUIRE);
+    spu_dcache_ent* e = &t_dcache[((lsa >> 2) ^ (id * 0x9E3779B1u)) & (SPU_DCACHE_ENTRIES - 1)];
+    if (e->fn && e->id == id && e->lsa == lsa && e->rgen == rgen &&
+        e->residency == c->dcache_residency && e->image == c->image_id &&
+        e->ovl == c->resident_ovl && e->task == c->resident_task) {
+        if (e->reloc) c->reloc_delta = e->reloc_delta;
+        if (mode == 2) {
+            __atomic_fetch_add(&s_dcache_hits, 1, __ATOMIC_RELAXED);
+            const spu_lifted_fn full = spu_lifted_lookup_full(ctx, lsa, NULL);
+            if (full != e->fn) {
+                if (__atomic_fetch_add(&s_dcache_shadow_bad, 1, __ATOMIC_RELAXED) < 16)
+                    fprintf(stderr, "[spu-dcache] shadow mismatch img=%d ovl=%d task=%d lsa=0x%05X "
+                            "cached=%p full=%p\n", c->image_id, c->resident_ovl, c->resident_task,
+                            lsa, (void*)e->fn, (void*)full);
+                e->fn = NULL;
+                return full;
+            }
+            spu_dcache_shadow_stats();
+        }
+        return e->fn;
+    }
+    if (mode == 2) {   /* shared counters only in shadow mode: they would bounce between SPU threads */
+        __atomic_fetch_add(&s_dcache_misses, 1, __ATOMIC_RELAXED);
+        spu_dcache_shadow_stats();
+    }
+    int reloc = 0;
+    const spu_lifted_fn fn = spu_lifted_lookup_full(ctx, lsa, &reloc);
+    if (fn) {
+        /* The resolver may have verified a pending slot; the entry records the
+         * residency it resolved against, read after it. */
+        e->fn = fn; e->id = id; e->lsa = lsa; e->rgen = rgen;
+        e->residency = c->dcache_residency; e->image = c->image_id;
+        e->ovl = c->resident_ovl; e->task = c->resident_task;
+        e->reloc = reloc; e->reloc_delta = c->reloc_delta;
+    }
+    return fn;
 }
 
 /* ---- Swappable code overlays (see spu_context.resident_ovl) --------------
@@ -1674,30 +1904,140 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
  * the image id its lifted functions were registered under. The MFC GET path
  * marks that overlay resident in the streaming context; dispatch retries a
  * primary-image miss against the resident overlay's registry. */
-typedef struct { uint32_t src_ea; int image_id; uint8_t sig[16]; int has_sig; uint32_t span; } spu_ovl_src;
+typedef struct { uint32_t src_ea; int image_id; uint8_t sig[16]; int has_sig; uint32_t span;
+                 uint32_t load_lsa; unsigned code_count; spu_overlay_code_segment* code;
+                 uint32_t canon; } spu_ovl_src;
 /* 6 FMOD codec/DSP overlays + up to 89 WWS job-code modules (all stream into
  * the same job code buffer at LS 0x4000, dispatched by content signature). */
 #define SPU_OVL_SRC_MAX 128
 static spu_ovl_src s_ovl_src[SPU_OVL_SRC_MAX];
 static int s_ovl_src_count = 0;
+/* Monotonic: published before any signature entry becomes visible through
+ * s_ovl_src_count. A reader that acquired that count cannot miss the flag.
+ * This lets EA-only registries reject unrelated GETs of every size. */
+static atomic_int s_ovl_has_sig;
+
+/* Every MFC GET is checked against the registered sources, and a job that
+ * streams its data in small pieces issues thousands of GETs a frame against
+ * up to SPU_OVL_SRC_MAX sources. A GET under 512 bytes can only match a
+ * source by EA (signature entries need >= 512 bytes), so keep every
+ * registered source EA in an insert-only open-addressed set and skip the
+ * scan for a small GET whose EA was never registered.
+ *
+ * The set is a superset of the EA-keyed entries the scan can see: it has
+ * four times as many slots as there can be sources (so an insert always
+ * finds a slot, and a probe always reaches an empty one), nothing is ever
+ * removed, and an EA is inserted before the source count that publishes its
+ * entry is release-stored. spu_overlay_note_get acquire-loads the count
+ * before probing, so any entry the scan would visit is already in the set. */
+#define SPU_OVL_EA_SET 512u
+static uint32_t s_ovl_ea_set[SPU_OVL_EA_SET];
+static uint8_t s_ovl_ea_used[SPU_OVL_EA_SET];
+static unsigned spu_ovl_ea_slot(uint32_t ea) { return (ea * 0x9E3779B1u) >> 23; }
+static void spu_ovl_ea_add(uint32_t ea)
+{
+    for (unsigned i = spu_ovl_ea_slot(ea), n = 0; n < SPU_OVL_EA_SET; ++n, i = (i + 1) & (SPU_OVL_EA_SET - 1)) {
+        if (__atomic_load_n(&s_ovl_ea_used[i], __ATOMIC_ACQUIRE)) {
+            if (s_ovl_ea_set[i] == ea) return;
+            continue;
+        }
+        s_ovl_ea_set[i] = ea;
+        __atomic_store_n(&s_ovl_ea_used[i], 1, __ATOMIC_RELEASE);
+        return;
+    }
+}
+static int spu_ovl_ea_known(uint32_t ea)
+{
+    for (unsigned i = spu_ovl_ea_slot(ea), n = 0; n < SPU_OVL_EA_SET; ++n, i = (i + 1) & (SPU_OVL_EA_SET - 1)) {
+        if (!__atomic_load_n(&s_ovl_ea_used[i], __ATOMIC_ACQUIRE)) return 0;
+        if (s_ovl_ea_set[i] == ea) return 1;
+    }
+    return 1;   /* full (cannot happen): never filter */
+}
+
+/* Registration has one writer. Publish each fully-initialized entry only after
+ * adding its EA to the discovery set. */
+static void spu_overlay_publish_ea(spu_ovl_src source)
+{
+    spu_ovl_ea_add(source.src_ea);
+    s_ovl_src[s_ovl_src_count] = source;
+    __atomic_store_n(&s_ovl_src_count, s_ovl_src_count + 1, __ATOMIC_RELEASE);
+}
 
 void spu_overlay_register_source(uint32_t content_ea, int image_id)
 {
-    if (s_ovl_src_count < SPU_OVL_SRC_MAX) {
-        s_ovl_src[s_ovl_src_count].src_ea = content_ea;
-        s_ovl_src[s_ovl_src_count].image_id = image_id;
-        s_ovl_src[s_ovl_src_count].has_sig = 0;
-        s_ovl_src_count++;
-    }
+    if (s_ovl_src_count < SPU_OVL_SRC_MAX)
+        spu_overlay_publish_ea((spu_ovl_src){.src_ea = content_ea, .image_id = image_id});
 }
 
-/* Register a bounded code image that may coexist with other streamed images.
- * Its functions must be translated at the local-store addresses used by the title. */
 void spu_overlay_register_region(uint32_t content_ea, uint32_t span, int image_id)
 {
     if (!span || span > SPU_LS_SIZE || s_ovl_src_count >= SPU_OVL_SRC_MAX) return;
-    spu_overlay_register_source(content_ea, image_id);
-    s_ovl_src[s_ovl_src_count - 1].span = span;
+    spu_overlay_publish_ea((spu_ovl_src){.src_ea = content_ea, .image_id = image_id, .span = span});
+}
+
+/* And for position-independent code the title copies to a different LS address at each
+ * load (GoW:A's BatchJobList jobs place four EBOOT blobs at a new 16-byte-aligned address
+ * every time): lifted ONCE at a canonical base with spu_lifter.py --reloc. A GET of the
+ * content at any address makes that copy resident; dispatch then looks the function up at
+ * canon + offset and sets ctx->reloc_delta, which the lifted code adds to every address
+ * it derives from its own pc. */
+void spu_overlay_register_region_reloc(uint32_t content_ea, uint32_t span, uint32_t canon, int image_id)
+{
+    if (!canon || canon >= SPU_LS_SIZE || span > SPU_LS_SIZE - canon) return;
+    { static int s_off = -1; if (s_off < 0) { const char* e = getenv("SPU_RELOC_OFF"); s_off = e && e[0] == '1'; }
+      if (s_off) return; }   /* SPU_RELOC_OFF=1: leave that code to the interpreter (A/B) */
+    if (!span || s_ovl_src_count >= SPU_OVL_SRC_MAX) return;
+    spu_overlay_publish_ea((spu_ovl_src){.src_ea = content_ea, .image_id = image_id,
+                                        .span = span, .canon = canon});
+}
+
+/* Residency proves which load happened, not what the bytes are: the source EA
+ * could hold different content than was lifted. Compare the lifted segments
+ * once per load, at the first dispatch into the span, instead of at every
+ * transfer. Any later GET into the span resets the slot to pending (contiguous
+ * continuation) or clears it (anything else), see spu_overlay_note_get. */
+enum { SPU_OVERLAY_PENDING = 1, SPU_OVERLAY_VERIFIED, SPU_OVERLAY_REJECTED };
+#define SPU_OVERLAY_CODE_SEGMENTS 8u
+int spu_overlay_register_verified_region(uint32_t content_ea, uint32_t load_lsa,
+    uint32_t span, int image_id, const spu_overlay_code_segment* code, unsigned count)
+{
+    if (!span || load_lsa >= SPU_LS_SIZE || span > SPU_LS_SIZE - load_lsa || image_id <= 0 ||
+        !code || !count || count > SPU_OVERLAY_CODE_SEGMENTS || s_ovl_src_count >= SPU_OVL_SRC_MAX)
+        return 0;
+    size_t total = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const spu_overlay_code_segment* c = &code[i];
+        if (!c->bytes || !c->size || c->lsa < load_lsa || c->size > span ||
+            c->lsa - load_lsa > span - c->size) return 0;
+        total += c->size;
+    }
+    spu_overlay_code_segment* copy = (spu_overlay_code_segment*)malloc(count * sizeof *copy + total);
+    if (!copy) return 0;
+    uint8_t* bytes = (uint8_t*)(copy + count);
+    for (unsigned i = 0; i < count; ++i) {
+        copy[i] = code[i];
+        memcpy(bytes, code[i].bytes, code[i].size);
+        copy[i].bytes = bytes;
+        bytes += code[i].size;
+    }
+    spu_overlay_publish_ea((spu_ovl_src){.src_ea = content_ea, .image_id = image_id,
+                                        .span = span, .load_lsa = load_lsa,
+                                        .code_count = count, .code = copy});
+    return 1;
+}
+
+static int spu_overlay_resident_verified(spu_context* ctx, unsigned slot)
+{
+    int* state = &ctx->resident_code[slot].verify_state;
+    if (*state == SPU_OVERLAY_PENDING) {
+        const spu_ovl_src* o = &s_ovl_src[ctx->resident_code[slot].source_index];
+        int match = 1;
+        for (unsigned i = 0; match && i < o->code_count; ++i)
+            match = !memcmp(ctx->ls + o->code[i].lsa, o->code[i].bytes, o->code[i].size);
+        *state = match ? SPU_OVERLAY_VERIFIED : SPU_OVERLAY_REJECTED;
+    }
+    return *state == SPU_OVERLAY_VERIFIED;
 }
 
 /* Register one-way runtime entries that replace the guest call stack.
@@ -1707,11 +2047,13 @@ static struct { uint32_t entry; int image_id; } s_stack_reset[16];
 static unsigned s_stack_reset_count;
 /* Read by the drain fast path: zero means spu_check_stack_reset is a no-op. */
 volatile unsigned g_spu_stack_reset_n;
+uint8_t g_spu_stack_reset_hint[1024];
 void spu_register_stack_reset_entry(uint32_t entry, int image_id)
 {
     if (s_stack_reset_count < 16) {
         s_stack_reset[s_stack_reset_count].entry = entry & SPU_LS_MASK;
         s_stack_reset[s_stack_reset_count++].image_id = image_id;
+        g_spu_stack_reset_hint[((entry & SPU_LS_MASK) >> 2) & 1023u] = 1;
         g_spu_stack_reset_n = s_stack_reset_count;
     }
 }
@@ -1792,7 +2134,8 @@ void spu_overlay_register_sig(const uint8_t sig[16], int image_id)
         s_ovl_src[s_ovl_src_count].image_id = image_id;
         memcpy(s_ovl_src[s_ovl_src_count].sig, sig, 16);
         s_ovl_src[s_ovl_src_count].has_sig = 1;
-        s_ovl_src_count++;
+        atomic_store_explicit(&s_ovl_has_sig, 1, memory_order_release);
+        __atomic_store_n(&s_ovl_src_count, s_ovl_src_count + 1, __ATOMIC_RELEASE);
     }
 }
 
@@ -1858,24 +2201,46 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
         if (!ctx->resident_code[slot].image_id) continue;
         uint32_t base = ctx->resident_code[slot].lsa;
         uint32_t end = base + ctx->resident_code[slot].size;
-        if (lsa < end && lsa + size > base &&
-            (lsa < base || ea != ctx->resident_code[slot].source_ea + (lsa - base)))
-            ctx->resident_code[slot].image_id = 0;
+        if (lsa < end && lsa + size > base) {
+            if (lsa < base || ea != ctx->resident_code[slot].source_ea + (lsa - base)) {
+                ctx->resident_code[slot].image_id = 0;
+                ++ctx->dcache_residency;
+            } else if (ctx->resident_code[slot].verify_state) {
+                ctx->resident_code[slot].verify_state = SPU_OVERLAY_PENDING;
+                ++ctx->dcache_residency;
+            }
+        }
     }
-    for (int i = 0; i < s_ovl_src_count; i++) {
+    int nsrc = __atomic_load_n(&s_ovl_src_count, __ATOMIC_ACQUIRE);
+    /* Invalidate destination code/residency above even for an unrelated EA.
+     * Acquire count before the signature flag: if this snapshot contains a
+     * signature, its earlier flag publication is visible. A racing future
+     * signature can only force an unnecessary scan of the older snapshot. */
+    if ((size < 512 || !atomic_load_explicit(&s_ovl_has_sig, memory_order_acquire)) &&
+        !spu_ovl_ea_known(ea)) return;
+    for (int i = 0; i < nsrc; i++) {
         const spu_ovl_src* o = &s_ovl_src[i];
         int hit = o->has_sig ? (size >= 512 && memcmp(ls, o->sig, 16) == 0)
                              : (o->src_ea == ea);
         if (hit) {
             if (o->span) {
                 if (lsa + o->span > SPU_LS_SIZE) return;
+                /* Verified code was lifted for one load address. */
+                if (o->code && lsa != o->load_lsa) continue;
                 for (unsigned slot = 0; slot < 4; ++slot) {
-                    if (ctx->resident_code[slot].image_id && ctx->resident_code[slot].lsa != lsa)
+                    /* A relocatable image takes over its own previous placement's slot: each load
+                     * lands somewhere new, and stale copies would fill the slots. */
+                    if (ctx->resident_code[slot].image_id && ctx->resident_code[slot].lsa != lsa &&
+                        !(o->canon && ctx->resident_code[slot].image_id == o->image_id))
                         continue;
                     ctx->resident_code[slot].lsa = lsa;
                     ctx->resident_code[slot].size = o->span;
                     ctx->resident_code[slot].source_ea = ea;
                     ctx->resident_code[slot].image_id = o->image_id;
+                    ctx->resident_code[slot].verify_state = o->code ? SPU_OVERLAY_PENDING : 0;
+                    ctx->resident_code[slot].source_index = i;
+                    ctx->resident_code[slot].canon = o->canon;
+                    ++ctx->dcache_residency;
                     return;
                 }
                 fprintf(stderr, "[spu-ovl] no free resident code span for image %d\n", o->image_id);
@@ -1901,7 +2266,8 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
  * chunk), so resident_ovl is set at branch-in time by matching the buffer head. */
 int spu_overlay_match_sig(const uint8_t hdr[16])
 {
-    for (int i = 0; i < s_ovl_src_count; i++) {
+    const int count = __atomic_load_n(&s_ovl_src_count, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < count; i++) {
         const spu_ovl_src* o = &s_ovl_src[i];
         if (o->has_sig && memcmp(hdr, o->sig, 16) == 0)
             return o->image_id;
@@ -1963,6 +2329,9 @@ static int spu_runtime_code_claim(spu_context* ctx)
         ctx->resident_code[slot].size = m->size;
         ctx->resident_code[slot].source_ea = 0;
         ctx->resident_code[slot].image_id = m->image_id;
+        ctx->resident_code[slot].verify_state = 0;
+        ctx->resident_code[slot].canon = 0;
+        ++ctx->dcache_residency;
         if (PS3_LOG_FIRST(s_log, 16))
             fprintf(stderr, "[spu-rtcode] img=%d LS 0x%05X..0x%05X -> lifted image %d\n",
                     ctx->image_id, m->lsa, m->lsa + m->size, m->image_id);
@@ -2510,26 +2879,7 @@ void spu_indirect_branch(spu_context* ctx)
         if (!ti && !ctx->resident_task) ti = spu_taskset_task_image(ctx->pc);
         if (ti) ctx->resident_task = ti;
     }
-    /* The launched task owns the shared task-code region: resolve it there FIRST
-     * so a co-resident task at the same LS base cannot shadow it. (resident_task
-     * is 0 outside the region, so this only ever fires for genuine task code.) */
-    spu_fn fn = NULL;
-    int code_owner = 0;
-    for (unsigned slot = 0; slot < 4; ++slot) {
-        if (ctx->resident_code[slot].image_id && ctx->pc >= ctx->resident_code[slot].lsa &&
-            ctx->pc - ctx->resident_code[slot].lsa < ctx->resident_code[slot].size) {
-            code_owner = ctx->resident_code[slot].image_id;
-            fn = spu_lookup(ctx->pc, code_owner);
-            break;
-        }
-    }
-    if (!code_owner && ctx->resident_task)
-        fn = spu_lookup(ctx->pc, ctx->resident_task);
-    /* Resident overlay next: streamed code overwrote that LS range, so its lift
-     * is the truth there -- the base image's stale bytes at the same addresses
-     * may also be registered (historical junk lifts) and must lose. */
-    if (!code_owner && !fn && ctx->resident_ovl) fn = spu_lookup(ctx->pc, ctx->resident_ovl);
-    if (!code_owner && !fn) fn = spu_lookup(ctx->pc, ctx->image_id);
+    spu_fn fn = (spu_fn)spu_lifted_lookup(ctx, ctx->pc);
     /* The job returned through the link register we planted: it is finished.
      * Its outermost frame ends in `bi $r0`, and r0 was 0 -- so without this the
      * return landed on LS 0, which is the job's OWN entry, and it ran a second
@@ -2586,7 +2936,7 @@ void spu_indirect_branch(spu_context* ctx)
         }
     }
 
-    if (!fn && !code_owner && !ctx->policy_mode && s_rt_module_count) {
+    if (!fn && !ctx->policy_mode && s_rt_module_count && !spu_resident_code_owner(ctx, ctx->pc)) {
         const int owner = spu_runtime_code_claim(ctx);
         if (owner) fn = spu_lookup(ctx->pc, owner);
     }

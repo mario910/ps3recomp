@@ -34,6 +34,12 @@ extern "C" {
 
 extern uint8_t* vm_base;
 
+static inline int mfc_ea_is_thread_ls(uint64_t ea)
+{
+    return ea >= SPU_THREAD_EA_BASE &&
+           ea < SPU_THREAD_EA_BASE + SPU_THREAD_LS_MAX * SPU_THREAD_EA_STRIDE;
+}
+
 /* Guard against a guest DMA whose effective address lands in reserved-but-
  * uncommitted guest memory (the 4 GB VM is MEM_RESERVE; only main mem / RSX /
  * SPU / lv2-heap / stack pages are committed). A garbage EA must be treated
@@ -49,7 +55,7 @@ static inline int mfc_ea_range_committed(uint64_t ea, uint32_t size)
      * committed state so the steady-state cost is two bit tests; only a first
      * touch per page pays the VirtualQuery syscall. */
     uint32_t e = (uint32_t)ea;
-    if (size == 0) return 0;
+    if (size == 0 || mfc_ea_is_thread_ls(e)) return 0;
     if ((uint64_t)e + (uint64_t)size > 0x100000000ull) return 0;   /* past 4 GB */
     if (!vm_base) return 0;
     /* Committed-page bitmap as a self-healing CACHE of VirtualQuery. The
@@ -166,6 +172,44 @@ static inline int mfc_is_fence(uint32_t cmd)
     return (cmd & 0x02) != 0; /* fence variants have bit 1 set */
 }
 
+/* PS3RECOMP_SPU_PUT_WATCH=<hex EA> (opt-in diagnostic, numbers only): report
+ * every PUT, list-element PUT or SDCRZ whose guest range covers that word,
+ * before it lands, with the issuing SPU, its image, pc and link, the resident
+ * code image that pc lies in, the command and range, and the word's old and
+ * new value. SPU_WATCHEA is checked once per submitted command, so the
+ * elements of a DMA list escape it; this runs per transfer. Capped at 20000
+ * reports. Unset, the transfer path tests one cached zero. */
+#if defined(__GNUC__)
+__attribute__((noinline, cold, unused))   /* unused: not every includer transfers */
+#endif
+static void spu_put_watch_hit(const spu_context* spu, uint32_t lsa, uint64_t ea, uint32_t size,
+                              uint32_t cmd, uint32_t watch)
+{
+    static volatile LONG s_hits = 0;   /* saturates at the cap */
+    if (InterlockedIncrement(&s_hits) > 20000) { InterlockedExchange(&s_hits, 20001); return; }
+    const uint32_t off = watch - (uint32_t)ea;
+    const uint8_t* now = vm_base + watch;
+    const uint32_t before = (uint32_t)now[0] << 24 | (uint32_t)now[1] << 16 | (uint32_t)now[2] << 8 | now[3];
+    uint32_t after = 0;
+    if ((cmd & 0xFFFFu) != MFC_SDCRZ_CMD) {
+        const uint8_t* src = spu->ls + ((lsa + off) & SPU_LS_MASK);
+        after = (uint32_t)src[0] << 24 | (uint32_t)src[1] << 16 | (uint32_t)src[2] << 8 | src[3];
+    }
+    int code_image = 0;
+    const uint32_t pc = spu->pc & SPU_LS_MASK;
+    for (unsigned i = 0; i < 4; ++i)
+        if (spu->resident_code[i].image_id && pc >= spu->resident_code[i].lsa &&
+            pc - spu->resident_code[i].lsa < spu->resident_code[i].size) {
+            code_image = spu->resident_code[i].image_id;
+            break;
+        }
+    extern unsigned long long ps3_ms_now(void);
+    fprintf(stderr, "[spu-put-watch] t_ms=%llu spu=%u image=%d pc=0x%05X lr=0x%05X code_image=%d "
+                    "cmd=0x%02X ea=0x%08X lsa=0x%05X size=%u word=0x%08X before=0x%08X after=0x%08X\n",
+            ps3_ms_now(), spu->spu_id, spu->image_id, pc, spu->gpr[0]._u32[0] & SPU_LS_MASK, code_image,
+            cmd & 0xFFu, (uint32_t)ea, lsa & SPU_LS_MASK, size, watch, before, after);
+}
+
 /*
  * Execute a single DMA transfer between local store and main memory.
  * Returns 0 on success, -1 on error.
@@ -186,6 +230,12 @@ static inline void mfc_lean_copy(uint8_t* dst, const uint8_t* src, uint32_t size
 static inline int mfc_do_transfer_full(spu_context* spu, uint32_t lsa, uint64_t ea,
                                    uint32_t size, uint32_t cmd)
 {
+    { static uint32_t s_pw = 1u;   /* 1: not read yet, 0: off, else the watched word */
+      if (s_pw == 1u) { const char* e = getenv("PS3RECOMP_SPU_PUT_WATCH");
+                        s_pw = e && *e ? (uint32_t)strtoul(e, 0, 16) & ~3u : 0u; }
+      if (s_pw && (mfc_is_put(cmd) || (cmd & 0xFFFFu) == MFC_SDCRZ_CMD) &&
+          !(ea >> 32) && (uint32_t)ea <= s_pw && s_pw - (uint32_t)ea < size)
+          spu_put_watch_hit(spu, lsa, ea, size, cmd, s_pw); }
     /* Upper16 command-channel bits carry replacement/transfer class IDs. */
     if ((cmd & 0xFFFFu) == MFC_SDCRZ_CMD) {
         /* CBEA 1.02 section 7.7.3: SDCRZ writes zeros in EA space, without an
@@ -428,6 +478,26 @@ static inline int mfc_do_transfer_full(spu_context* spu, uint32_t lsa, uint64_t 
      * would corrupt host heap past spu->ls). */
     if ((uint64_t)lsa + (uint64_t)size > (uint64_t)SPU_LS_SIZE)
         return -1;
+
+    /* SPU thread local stores are mapped into the effective-address space at
+     * 0xF0000000 + spu_num * 0x100000 (lv2 SYS_SPU_THREAD_BASE_LOW and
+     * SYS_SPU_THREAD_OFFSET); a transfer there moves data between local
+     * stores. Resistance 3's collision job gathers 16-byte records out of SPU
+     * 0's local store this way (GETs from 0xF0007400); reading guest memory
+     * there instead handed it zeros, and no query ever hit the level.
+     * TODO: only SPURS policy contexts are registered (spu_thread_ls_peer);
+     * plain SPU thread groups and the problem-state area above 0x40000 are
+     * not mapped. */
+    if (mfc_ea_is_thread_ls(ea) && (mfc_is_get(cmd) || mfc_is_put(cmd))) {
+        uint32_t off = ((uint32_t)ea - SPU_THREAD_EA_BASE) % SPU_THREAD_EA_STRIDE;
+        spu_context* peer = spu_thread_ls_peer(spu, ((uint32_t)ea - SPU_THREAD_EA_BASE) / SPU_THREAD_EA_STRIDE);
+        if (peer && off + size <= SPU_LS_SIZE) {
+            if (mfc_is_get(cmd)) memmove(&spu->ls[lsa], &peer->ls[off], size);
+            else                 memmove(&peer->ls[off], &spu->ls[lsa], size);
+            return 0;
+        }
+        return -1;
+    }
 
     /* Reject transfers whose main-memory range is not committed guest memory,
      * so a garbage EA (e.g. from an incomplete SPURS context) is a failed DMA
@@ -675,10 +745,18 @@ static inline int mfc_do_transfer_full(spu_context* spu, uint32_t lsa, uint64_t 
          * snapshot against a line this copy has already replaced and commits
          * over it, and a peer parked on RdEventStat sleeps through the write.
          *
-         * So when the span touches a reserved line the copy and the notify run
-         * as ONE critical section under the lock-line lock -- the same contract
-         * the PPU store path and the PUTLLC commit keep, and the only way the
-         * copy cannot land inside a peer's compare-and-commit window. Spans
+         * So a reserved line's copy and its notify run as ONE critical section
+         * under the lock-line lock -- the same contract the PPU store path and
+         * the PUTLLC commit keep, and the only way the copy cannot land inside
+         * a peer's compare-and-commit window. Only the reserved lines need it:
+         * in a multi-line span the others are copied first, without the lock,
+         * exactly as an unreserved span is, and the locked pass then copies the
+         * lines it skipped and notifies every reserved one. A line reserved
+         * after its unlocked copy is notified there but NOT copied again: a
+         * peer may already have reserved and committed it on top of our bytes,
+         * and a second copy would write that commit back over. A wide PUT that
+         * touches one queue line no longer holds every other SPU's atomics off
+         * for the whole copy. Spans
          * that touch no reserved line keep the lock-free copy: bulk asset PUTs
          * are large and hot, and the scan is a bitmap bit per 128 bytes against
          * a global that stays zero until an SPU reserves its first line.
@@ -766,10 +844,19 @@ static inline int mfc_do_transfer_full(spu_context* spu, uint32_t lsa, uint64_t 
         /* POISON-DMA detector: does an SPU PUT write the singleton object region
          * (0x40003000-0x40005000) or carry the 0xC708C708 poison? This host-side
          * memcpy bypasses vm_write32/AWATCH, so it's the prime suspect for the
-         * garbage fn-ptr fields that cause the 0xC708C708 vcall crash. */
+         * garbage fn-ptr fields that cause the 0xC708C708 vcall crash.
+         * PUTs outside the region are only scanned for the poison word with
+         * SPU_POISON_DMA_WATCH=1 (see below). */
         { uint32_t e = (uint32_t)ea;
           int hitregion = (e < 0x40005000u && e + size > 0x40003000u);
           int haspoison = 0;
+          static int s_poison_watch = -1;
+          /* SPU_POISON_DMA_WATCH=1 (any value): scan every PUT payload for the
+           * poison word and also log PUTs that carry it outside the region.
+           * Unset, only PUTs into the region are scanned (their lines are
+           * unchanged): the scan is a second pass over every byte of every PUT. */
+          if (s_poison_watch < 0) s_poison_watch = getenv("SPU_POISON_DMA_WATCH") ? 1 : 0;
+          if (hitregion || s_poison_watch)
           for (uint32_t o = 0; o + 4 <= size; o += 4) {
               uint32_t w; memcpy(&w, (const char*)ls_ptr + o, 4);
               if (w == 0x08C708C7u) { haspoison = 1; break; } /* 0xC708C708 BE in LS bytes */
@@ -884,7 +971,12 @@ static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
             spu->list_stall_cmd[t]       = base_cmd;
             spu->list_stall_mask |= (1u << t);  /* this tag now has a parked list */
             spu->list_stall_stat |= (1u << t);  /* accumulate into the notify mask */
-            spu->event_status    |= 0x2u;       /* SPU_EVENT_SN stall-and-notify */
+            /* Reservation invalidation can publish LR from another thread, and
+             * WrEventAck clears bits from this one. SPU_EVENT_SET is an atomic
+             * fetch-or (#492), so none of the three can read-modify-write a
+             * freshly raised notification away -- which is what this needed the
+             * lock-line lock for before. */
+            SPU_EVENT_SET(spu, 0x2u);           /* SPU_EVENT_SN stall-and-notify */
             /* Real MFC runs a queued list asynchronously, so the notify lands
              * AFTER the arming code finishes. We run it inline here, so hold the
              * resulting interrupt off for a few drain ticks -- otherwise the WWS
@@ -1007,6 +1099,9 @@ static inline void mfc_repeat_check(spu_context* spu, uint64_t ea, uint32_t lsa)
     { static SPU_THREAD_LOCAL uint32_t s_last_ea, s_last_lsa, s_rep, s_serial;
       static SPU_THREAD_LOCAL unsigned long long s_since;
       static uint32_t s_limit = 0; static unsigned long long s_secs; static int s_across;
+      static unsigned long s_log_limit;
+      static SPU_THREAD_LOCAL unsigned long s_logged_episodes;
+      static SPU_THREAD_LOCAL uint32_t s_log_pc, s_log_size;
       extern unsigned long long ps3_ms_now(void);
       extern SPU_THREAD_LOCAL unsigned g_spu_run_serial;
       if (!s_limit) { const char* e = getenv("SPU_DMA_REPEAT_LIMIT");
@@ -1014,11 +1109,16 @@ static inline void mfc_repeat_check(spu_context* spu, uint64_t ea, uint32_t lsa)
                       e = getenv("SPU_DMA_REPEAT_SECS");
                       s_secs = e ? strtoull(e, 0, 0) : 30u;
                       e = getenv("SPU_DMA_REPEAT_ACROSS_RUNS");
-                      s_across = e && e[0] == '1'; }
+                      s_across = e && e[0] == '1';
+                      e = getenv("SPU_DMA_REPEAT_LOG");
+                      s_log_limit = e ? strtoul(e, 0, 0) : 0; }
       if (!s_across && s_serial != g_spu_run_serial) {
           s_serial = g_spu_run_serial; s_last_ea = s_last_lsa = 0xFFFFFFFFu; s_rep = 0; s_since = 0; }
       if ((uint32_t)ea == s_last_ea && lsa == s_last_lsa) {
-          if (++s_rep >= s_limit && !s_since) s_since = ps3_ms_now();
+          if (++s_rep >= s_limit && !s_since) {
+              s_since = ps3_ms_now();
+              if (s_log_limit) { s_log_pc = (uint32_t)spu->pc; s_log_size = spu->mfc_size; }
+          }
           if (s_rep >= s_limit && ps3_ms_now() - s_since >= s_secs * 1000u) {
               s_rep = 0; s_since = 0;   /* re-arm: the chain may run this job again */
               extern void spu_halt(spu_context*);
@@ -1037,7 +1137,17 @@ static inline void mfc_repeat_check(spu_context* spu, uint64_t ea, uint32_t lsa)
                           (uint32_t)ea, lsa);
               Sleep(1);
           }
-      } else { s_last_ea = (uint32_t)ea; s_last_lsa = lsa; s_rep = 0; s_since = 0; } }
+      } else {
+          if (s_since && s_logged_episodes < s_log_limit) {
+              ++s_logged_episodes;
+              fprintf(stderr, "[dma-repeat] spu=%u img=%d pc=0x%05X ea=0x%08X "
+                      "lsa=0x%05X size=%u repeats=%u us=%llu\n",
+                      spu->spu_id & 7u, spu->image_id, s_log_pc & SPU_LS_MASK,
+                      s_last_ea, s_last_lsa, s_log_size, s_rep,
+                      (ps3_ms_now() - s_since) * 1000ull);
+          }
+          s_last_ea = (uint32_t)ea; s_last_lsa = lsa; s_rep = 0; s_since = 0;
+      } }
 }
 
 /* ---------------------------------------------------------------------------
@@ -1118,7 +1228,7 @@ static inline int mfc_submit_lean(mfc_engine* mfc, spu_context* spu, uint32_t cm
     if (size == 0 || size > MFC_MAX_DMA_SIZE || (size >= 16 && (size & 15u)) ||
         ((lsa ^ e) & 15u) || lsa > SPU_LS_MASK ||
         (uint64_t)lsa + size > (uint64_t)SPU_LS_SIZE || (ea >> 32) || e < 0x10000u ||
-        (uint64_t)e + size > 0x100000000ull || !vm_base ||
+        (uint64_t)e + size > 0x100000000ull || mfc_ea_is_thread_ls(e) || !vm_base ||
         g_spu_ls_watch_n != 0 || g_barrier_sync_watch ||
         (lsa == 0xA00u && e == 0x30023680u)) return 0;
     { const uint32_t p0 = e >> 16, p1 = (e + size - 1u) >> 16;   /* committed pages only */
@@ -1667,14 +1777,20 @@ static inline int mfc_submit_full(mfc_engine* mfc, spu_context* spu, uint32_t cm
          * sequence is exactly what the pipeline diagnosis needs. */
         extern uint32_t g_barrier_sync_watch;
         static int _post = 0;
-        int open = (_pn < 96) || (g_barrier_sync_watch && _post < 256);
-        if (open) {
-            if (_pn >= 96) _post++;
-            fprintf(stderr, "[spurs-pm] DMA cmd=0x%02X lsa=0x%05X ea=0x%09llX size=0x%X tag=%u\n",
-                    cmd, lsa, (unsigned long long)ea, size, tag);
-        } else if (_pn == 96)
-            fprintf(stderr, "[spurs-pm] DMA trace suppressed from here\n");
-        _pn++;
+        /* Once the trace has closed (96 lines and the suppression notice)
+         * nothing here can print again unless the barrier watch is armed, so
+         * stop advancing the counter: every policy-module DMA on every SPU
+         * thread was writing this one shared word. */
+        if (_pn <= 96 || g_barrier_sync_watch) {
+            int open = (_pn < 96) || (g_barrier_sync_watch && _post < 256);
+            if (open) {
+                if (_pn >= 96) _post++;
+                fprintf(stderr, "[spurs-pm] DMA cmd=0x%02X lsa=0x%05X ea=0x%09llX size=0x%X tag=%u\n",
+                        cmd, lsa, (unsigned long long)ea, size, tag);
+            } else if (_pn == 96)
+                fprintf(stderr, "[spurs-pm] DMA trace suppressed from here\n");
+            _pn++;
+        }
     }
 
     /* Execute the transfer.
