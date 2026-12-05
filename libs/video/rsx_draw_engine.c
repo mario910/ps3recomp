@@ -1663,6 +1663,27 @@ static void eng_surfaces_wrote(const u32* targets, u32 n_targets)
     }
 }
 
+/* SET_TEXTURE_BORDER_COLOR as rsx_be_sampler_desc.border. The colour is
+ * ARGB; a depth texture compares against its low 24 bits as depth. inFAMOUS
+ * 2's sun shadow maps (DEPTH24_D8, wrap BORDER, a depth compare) set
+ * 0x00FFFFFF, depth 1.0, so a lookup outside the map compares against the far
+ * plane; read as transparent black it compared against 0 instead and flipped
+ * the shadow term for everything the map does not cover.
+ * PS3RECOMP_ENG_BORDER=0: always transparent black, the old behaviour. */
+static u8 eng_border_class(u32 format, u32 border)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("PS3RECOMP_ENG_BORDER"); on = e ? atoi(e) : 1; }
+    if (!on) return 0u;
+    const u32 base = format & 0x9Fu;               /* without the LN/UN bits */
+    if (base >= 0x90u && base <= 0x93u)            /* DEPTH24_D8(_FLOAT), DEPTH16(_FLOAT) */
+        return (border & 0x00FFFFFFu) == 0x00FFFFFFu ? 2u : 0u;   /* 1.0 -> white, 0 -> black */
+    if (border == 0x00000000u) return 0u;
+    if (border == 0xFF000000u) return 1u;
+    if (border == 0xFFFFFFFFu) return 2u;
+    return 3u;                                     /* not expressible: edge clamp */
+}
+
 /* SET_TEXTURE_FILTER's min field is [18:16] (1 NEAREST, 2 LINEAR, then 3..6,
  * the four combinations of a nearest/linear minification with a
  * nearest/linear mip filter) and mag [26:24]; SET_TEXTURE_CONTROL0 carries
@@ -1670,6 +1691,7 @@ static void eng_surfaces_wrote(const u32* targets, u32 n_targets)
  * bias, SET_TEXTURE_FILTER [12:0], is not applied: the reference engine
  * leaves it at zero too. */
 static void eng_decode_sampler(u32 filter, u32 wrap, u32 control0,
+                               u32 format, u32 border,
                                rsx_be_sampler_desc* out)
 {
     const u32 minf = (filter >> 16) & 7u;
@@ -1681,6 +1703,8 @@ static void eng_decode_sampler(u32 filter, u32 wrap, u32 control0,
     out->wrap_s = (u8)(wrap & 0xFu);
     out->wrap_t = (u8)((wrap >> 8) & 0xFu);
     out->wrap_r = (u8)((wrap >> 16) & 0xFu);
+    out->border = (out->wrap_s == 4 || out->wrap_t == 4 || out->wrap_r == 4)
+        ? eng_border_class(format, border) : 0;
     out->min_lod = (float)((control0 >> 19) & 0xFFFu) / 256.0f;
     out->max_lod = out->mip_present ? (float)((control0 >> 7) & 0xFFFu) / 256.0f
                                     : 0.0f;
@@ -1958,6 +1982,32 @@ static int eng_debug_fp(u64 fp_hash, u32 pipeline)
     return 0;
 }
 
+/* User clip planes. NV4097_SET_USER_CLIP_PLANE_CONTROL (0x1478) holds one
+ * 4-bit op per plane (bits 0..23, planes 0..5): 0 disabled, 1 ENABLE_LT, 2
+ * ENABLE_GE. The vertex program writes the six distances into o[5].yzw and
+ * o[6].yzw (o[5].x is fog, o[6].x the point size). As RPCS3 does
+ * (fill_user_clip_data + the VP reg_table): GE keeps d >= 0 (factor +1), LT
+ * keeps d <= 0 (factor -1), a disabled plane never clips. A planar
+ * reflection clips its mirrored scene at the mirror plane this way; ignored,
+ * everything behind the plane was drawn into the reflection.
+ * Returns the op per plane, two bits each (0 = no plane enabled), the form
+ * rsx_vp_apply_user_clip takes. PS3RECOMP_ENG_USER_CLIP=0 ignores the
+ * register (the old behaviour). */
+static u32 eng_user_clip_key(void)
+{
+    const u32 ctl = rsx_dsp_reg(&g.rsx, 0x1478u);
+    if (!ctl) return 0;
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("PS3RECOMP_ENG_USER_CLIP"); on = e ? atoi(e) : 1; }
+    if (!on) return 0;
+    u32 key = 0;
+    for (u32 p = 0; p < 6; p++) {
+        const u32 op = (ctl >> (p * 4u)) & 0xFu;
+        if (op == 1u || op == 2u) key |= op << (p * 2u);
+    }
+    return key;
+}
+
 /* A guest fragment program's name for the debug knobs: its structural hash
  * (inline constants excluded) seeded with the FNV offset basis, the value
  * RSX_FP_DEBUG matches in the decompiler. Unlike a backend pipeline handle it
@@ -1992,6 +2042,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     const u32 srgb_output = !fixed && rsx_fp_srgb_output_enabled(
         rsx_dsp_reg(&g.rsx, 0x1FECu), fp_ctrl,
         rsx_dsp_reg(&g.rsx, 0x0208u) & 0x1Fu);
+    const u32 ucp = fixed ? 0 : eng_user_clip_key();
     const u32 bound_cube_mask = eng_cube_mask();
     const u32 bound_vol_mask = eng_volume_mask();
     rsx_fp_shadow_desc shadow[RSX_DSP_NUM_TEXTURES] = {{0}};
@@ -2067,6 +2118,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
             key = eng_fnv1a(shadow, sizeof shadow, key);
         }
         key = eng_fnv1a(&vtex_mask, sizeof vtex_mask, key);
+        if (ucp) key = eng_fnv1a(&ucp, sizeof ucp, key);
         key = eng_fnv1a(&unnorm_mask, sizeof unnorm_mask, key);
         if (unnorm_mask) key = eng_fnv1a(unnorm_dim, sizeof unnorm_dim, key);
         if (wpos_scaled) key = eng_fnv1a(wpos_grid, sizeof wpos_grid, key);
@@ -2108,6 +2160,13 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
         vi = rsx_vp_decompile_compact_ex(vp_uc, vp_instrs * 16u, vtex_mask,
                                          layout->mask, s_vs_hlsl,
                                          sizeof s_vs_hlsl);
+        if (vi > 0 && ucp && rsx_vp_apply_user_clip(s_vs_hlsl, sizeof s_vs_hlsl, ucp) < 0) {
+            vi = -1;
+            static u32 said;
+            if (PS3_LOG_FIRST(said, 8))
+                fprintf(stderr, "[rsx engine] user clip planes 0x%06X: vertex program text not in the"
+                                " decompiler's form, draw skipped\n", rsx_dsp_reg(&g.rsx, 0x1478u));
+        }
         fi = rsx_fp_decompile_buffered_shadow_color_expand_vol_ex(fp_uc, fp_size, fp_ctrl, cube_mask, vol_mask,
                 shadow_mask ? shadow : NULL, gamma_masks, expand_units ? expand_masks : NULL,
                 s_ps_hlsl, sizeof s_ps_hlsl, &nconst);
@@ -2533,7 +2592,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
         rsx_dsp_get_texture(&g.rsx, u, &t);
         if (!t.enabled) continue;
         mask |= 1u << u;
-        eng_decode_sampler(t.filter, t.wrap, t.control0, &samplers[u]);
+        eng_decode_sampler(t.filter, t.wrap, t.control0, t.format, t.border_color, &samplers[u]);
 
         int sampled = -1, own = 0, surface_at = -1;
         for (u32 i = 0; i < g.n_surfaces; i++) {
@@ -2674,7 +2733,7 @@ static u32 sink_bind_vertex_textures(
         if (!((vtex_mask >> u) & 1u)) continue;
         rsx_dsp_vertex_texture vt;
         rsx_dsp_get_vertex_texture(&g.rsx, u, &vt);
-        eng_decode_sampler(vt.filter, vt.wrap, vt.control0, &samplers[u]);
+        eng_decode_sampler(vt.filter, vt.wrap, vt.control0, vt.format, vt.border_color, &samplers[u]);
         /* A vertex unit has no crossbar, so its remap is the identity. */
         textures[u] = eng_texture_slot(vt.location, vt.offset, vt.format,
                                        vt.width, vt.height, vt.mipmaps,
@@ -3175,7 +3234,11 @@ static void sink_end(void* user, const rsx_dispatch* r)
         memcpy(g.fp_cb, g.fp_constants.values, g.fp_constants.count * 16u);
     { float* alpha = (float*)(g.fp_cb + nslots * 16u);
       alpha[0] = rsx_fp_alpha_ref(rs.alpha_ref_raw, rs.alpha_ref_format);
-      alpha[1] = alpha[2] = alpha[3] = 0.0f; }
+      /* SET_SHADER_WINDOW supplies the guest origin and pixel centers. */
+      const u32 win = rsx_dsp_reg(&g.rsx, 0x1D88u);
+      alpha[1] = ((win >> 12) & 0xFu) ? (float)(win & 0xFFFu) : 0.0f;
+      alpha[2] = ((win >> 16) & 0xFu) ? -0.5f : 0.0f;
+      alpha[3] = 0.0f; }
 
     eng_profile_step(&profile_at,&profile_ns[4]);
     pd_note(targets, n_targets, zslot, &rs, pipeline, tex_mask);
