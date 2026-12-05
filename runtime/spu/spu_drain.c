@@ -470,6 +470,20 @@ int spu_fast_lift_allowed(void)
            (g_spu_tailret >= 0 ? g_spu_tailret : spu_tailret_enabled()) == 0;
 }
 
+volatile int g_spu_direct = -1;
+
+void spu_direct_init(void)
+{
+    if (__atomic_load_n(&g_spu_direct, __ATOMIC_RELAXED) >= 0) return;
+    int enabled = 0;
+#ifdef SPU_DIRECT_TAILCALLS
+    const char* setting = getenv("PS3_SPU_DIRECT");
+    enabled = !(setting && !strcmp(setting, "0")) && spu_fast_lift_allowed() &&
+              !getenv("SPU_LOCKSTEP") && !getenv("SPU_PCHIST") && !getenv("SPURS_PM_FLOW");
+#endif
+    __atomic_store_n(&g_spu_direct, enabled, __ATOMIC_RELAXED);
+}
+
 /* spu_direct_hops.h: 1 once the startup-configured part of these hooks is
  * known to reduce to ctx->steps++, 0 if not (or SPU_DIRECT_HOPS=0). Lifted
  * code keeps returning here until then. */
@@ -511,6 +525,7 @@ void spu_drain_hop(spu_context* ctx, void (*fn)(spu_context*))
 
 void spu_drain_call(spu_context* ctx, uint32_t return_pc)
 {
+    if (__atomic_load_n(&g_spu_direct, __ATOMIC_RELAXED) < 0) spu_direct_init();
     spu_depth_guard(ctx);
     /* The frame an interrupt taken in THIS loop returns to. It stays armed
      * after the handler's first host function returns -- the handler keeps
