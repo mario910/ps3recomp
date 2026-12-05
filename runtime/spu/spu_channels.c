@@ -511,7 +511,8 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
         return 0;
 
     uint32_t ea  = ctx->mfc_eal & ~(uint32_t)(MFC_ATOMIC_LINE - 1);
-    uint32_t lsa = ctx->mfc_lsa & SPU_LS_MASK;
+    /* Atomic DMA ignores the low seven bits of both addresses. */
+    uint32_t lsa = ctx->mfc_lsa & SPU_LS_MASK & ~(uint32_t)(MFC_ATOMIC_LINE - 1);
     uint8_t* ls  = &ctx->ls[lsa];
     uint8_t* mem = vm_base + ea;
 
@@ -987,7 +988,7 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
         ctx->event_status &= ~v;
         spu_lockline_unlock();
         break;
-    case SPU_WrSRR0:         ctx->srr0 = v;                                 break;
+    case SPU_WrSRR0:         ctx->srr0 = v & (SPU_LS_MASK & ~3u);           break;
     default:
         /* Unknown / unhandled channel write -- ignore (matches a no-op SPU). */
         break;
@@ -1093,6 +1094,10 @@ static int spu_ch_ready(spu_context* ctx, uint32_t channel)
 void spu_ch_wake(spu_context* ctx)
 {
     if (!ctx) return;
+    /* Order the wake after the reader enters the wait or sees the data.
+     * The producer publishes the channel state before calling here. */
+    AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
+    ReleaseSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
     WakeAllConditionVariable((CONDITION_VARIABLE*)&ctx->ch_wait_cv);
 }
 
@@ -1234,7 +1239,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
         break;
     }
     case SPU_RdEventMask:   v = ctx->event_mask;                        break;
-    case SPU_RdEventStat:   spu_resv_lost_poll(ctx); v = ctx->event_status; break;
+    case SPU_RdEventStat:   spu_resv_lost_poll(ctx); v = ctx->event_status & ctx->event_mask; break;
     /* CBEA 9.8: numeric bit 0 is interrupt-enable, independent of run status.
      * This runtime models nonisolated SPUs, so the isolation bit stays clear. */
     case SPU_RdMachStat:    v = ctx->int_enable & 1u; break;

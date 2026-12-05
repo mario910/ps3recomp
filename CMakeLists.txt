@@ -697,6 +697,9 @@ if(PS3RECOMP_BUILD_TESTS)
             add_test(NAME rsx_immediate_vertices
                 COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_rsx_immediate_vertices.py")
+            add_test(NAME spu_channel_semantics
+                COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_spu_channel_semantics.py")
             add_test(NAME spu_interpreter_mpyui
                 COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_spu_interpreter_mpyui.py")
