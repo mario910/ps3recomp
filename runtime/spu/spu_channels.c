@@ -1767,7 +1767,7 @@ static int spu_overlay_resident_verified(spu_context* ctx, unsigned slot);
 
 /* Resolve resident code before task, overlay, or base-image functions. A
  * rejected verified load still owns the address and must run interpreted. */
-spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+static spu_lifted_fn spu_lifted_lookup_full(const spu_context* ctx, uint32_t lsa, int* reloc)
 {
     if (!ctx) return (spu_lifted_fn)spu_lookup(lsa, 0);
     for (unsigned slot = 0; slot < 4; ++slot) {
@@ -1780,13 +1780,119 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
         if (!canon) return (spu_lifted_fn)spu_lookup(lsa, ctx->resident_code[slot].image_id);
         const uint32_t base = ctx->resident_code[slot].lsa;
         spu_fn fn = spu_lookup(lsa - base + canon, ctx->resident_code[slot].image_id);
-        if (fn) ((spu_context*)ctx)->reloc_delta = (int32_t)(base - canon);
+        if (fn) {
+            ((spu_context*)ctx)->reloc_delta = (int32_t)(base - canon);
+            if (reloc) *reloc = 1;
+        }
         return (spu_lifted_fn)fn;
     }
     spu_fn fn = ctx->resident_task ? spu_lookup(lsa, ctx->resident_task) : NULL;
     if (!fn && ctx->resident_ovl) fn = spu_lookup(lsa, ctx->resident_ovl);
     if (!fn) fn = spu_lookup(lsa, ctx->image_id);
     return (spu_lifted_fn)fn;
+}
+
+/* ---- Dispatch cache (on by default; SPU_DISPATCH_CACHE=0 turns it off) -----
+ * Indirect dispatch and interpreter rejoin resolve the same few targets
+ * millions of times a second, and each resolution re-derives ownership: the
+ * resident code slots (verifying a pending load), then the task, overlay and
+ * primary registries, each a hash-chain walk. The answer changes only when one
+ * of its inputs does, so remember it per host thread, keyed by everything the
+ * resolver reads:
+ *  - the target and the context's image, resident overlay and resident task;
+ *  - the registry, by its append-only count (any registration drops every
+ *    entry);
+ *  - the context's resident code slots, by dcache_residency, which
+ *    spu_overlay_note_get (their only runtime writer) bumps on every change;
+ *  - the context's lifetime, by dcache_id: a context re-initialised at the
+ *    same address starts with id 0 and takes a fresh one.
+ * A verified slot is not re-compared, as without the cache (verify once per
+ * load); a store by SPU code into a verified span is not tracked, the same as
+ * there. Misses (NULL) are not cached, so a rejected or unlifted target is
+ * resolved every time, as before. SPU_DISPATCH_CACHE=shadow runs the full
+ * resolver on every hit, counts disagreements and returns its answer. */
+typedef struct {
+    spu_lifted_fn fn;
+    uint32_t id, lsa, rgen, residency;
+    int image, ovl, task;
+    /* A relocatable resolution also sets ctx->reloc_delta, which a hit must
+     * repeat: residency fixes the placement, so the delta is part of the answer. */
+    int reloc;
+    int32_t reloc_delta;
+} spu_dcache_ent;
+#define SPU_DCACHE_ENTRIES 512u
+static SPU_TLS spu_dcache_ent t_dcache[SPU_DCACHE_ENTRIES];
+static uint32_t s_dcache_next_id;
+static unsigned long long s_dcache_hits, s_dcache_misses, s_dcache_shadow_bad;
+static int spu_dcache_mode(void)   /* 0 off, 1 on, 2 shadow */
+{
+    static int s_mode = -1;
+    int m = __atomic_load_n(&s_mode, __ATOMIC_RELAXED);
+    if (m < 0) {
+        const char* e = getenv("SPU_DISPATCH_CACHE");
+        m = !e ? 1 : (!strcmp(e, "0") || !strcmp(e, "off")) ? 0 : !strcmp(e, "shadow") ? 2 : 1;
+        __atomic_store_n(&s_mode, m, __ATOMIC_RELAXED);
+    }
+    return m;
+}
+static void spu_dcache_shadow_stats(void)
+{
+    const unsigned long long n = __atomic_load_n(&s_dcache_hits, __ATOMIC_RELAXED) +
+                                 __atomic_load_n(&s_dcache_misses, __ATOMIC_RELAXED);
+    if (n && (n & ((1ull << 24) - 1)) == 0)
+        fprintf(stderr, "[spu-dcache] hits=%llu misses=%llu shadow_mismatches=%llu\n",
+                __atomic_load_n(&s_dcache_hits, __ATOMIC_RELAXED),
+                __atomic_load_n(&s_dcache_misses, __ATOMIC_RELAXED),
+                __atomic_load_n(&s_dcache_shadow_bad, __ATOMIC_RELAXED));
+}
+spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+{
+    const int mode = spu_dcache_mode();
+    if (!mode || !ctx) return spu_lifted_lookup_full(ctx, lsa, NULL);
+    spu_context* c = (spu_context*)ctx;
+    uint32_t id = c->dcache_id;
+    if (!id) {
+        do id = __atomic_add_fetch(&s_dcache_next_id, 1, __ATOMIC_RELAXED); while (!id);
+        c->dcache_id = id;
+    }
+    /* Read before the resolver walks the registry: an entry is never keyed by
+     * a count newer than the registry it saw. */
+    const uint32_t rgen = __atomic_load_n(&s_registry_gen, __ATOMIC_ACQUIRE);
+    spu_dcache_ent* e = &t_dcache[((lsa >> 2) ^ (id * 0x9E3779B1u)) & (SPU_DCACHE_ENTRIES - 1)];
+    if (e->fn && e->id == id && e->lsa == lsa && e->rgen == rgen &&
+        e->residency == c->dcache_residency && e->image == c->image_id &&
+        e->ovl == c->resident_ovl && e->task == c->resident_task) {
+        if (e->reloc) c->reloc_delta = e->reloc_delta;
+        if (mode == 2) {
+            __atomic_fetch_add(&s_dcache_hits, 1, __ATOMIC_RELAXED);
+            const spu_lifted_fn full = spu_lifted_lookup_full(ctx, lsa, NULL);
+            if (full != e->fn) {
+                if (__atomic_fetch_add(&s_dcache_shadow_bad, 1, __ATOMIC_RELAXED) < 16)
+                    fprintf(stderr, "[spu-dcache] shadow mismatch img=%d ovl=%d task=%d lsa=0x%05X "
+                            "cached=%p full=%p\n", c->image_id, c->resident_ovl, c->resident_task,
+                            lsa, (void*)e->fn, (void*)full);
+                e->fn = NULL;
+                return full;
+            }
+            spu_dcache_shadow_stats();
+        }
+        return e->fn;
+    }
+    if (mode == 2) {   /* shared counters only in shadow mode: they would bounce between SPU threads */
+        __atomic_fetch_add(&s_dcache_misses, 1, __ATOMIC_RELAXED);
+        spu_dcache_shadow_stats();
+    }
+    int reloc = 0;
+    const spu_lifted_fn fn = spu_lifted_lookup_full(ctx, lsa, &reloc);
+    if (fn) {
+        /* The resolver may have verified a pending slot; the entry records the
+         * residency it resolved against, read after it. */
+        e->fn = fn; e->id = id; e->lsa = lsa; e->rgen = rgen;
+        e->residency = c->dcache_residency; e->image = c->image_id;
+        e->ovl = c->resident_ovl; e->task = c->resident_task;
+        e->reloc = reloc; e->reloc_delta = c->reloc_delta;
+    }
+    return fn;
 }
 
 /* ---- Swappable code overlays (see spu_context.resident_ovl) --------------
