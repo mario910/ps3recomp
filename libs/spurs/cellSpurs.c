@@ -2858,8 +2858,13 @@ static struct {
     u16 max_grab;
     int run_count;
     volatile long running;   /* 1 while a host thread walks this chain */
-    volatile long kick_pending; /* native SPU kick must survive an active walk */
-    u32 resume_pc;  /* native workload signals resume, they do not recreate it */
+    volatile long kick_pending;
+    volatile long restart;
+    volatile long shutdown_requested;
+    u32 resume_pc, resume_return;
+    u64 stop_command;
+    int at_stop;
+    u8 spu_num;
 } s_jobchains[MAX_JOBCHAINS];
 
 void buzz_spurs_debug_snapshot(void)
@@ -2941,8 +2946,14 @@ s32 cellSpursJobChainAttributeSetName(u64 attr_ea, u64 name_ea)
 
 /* Register (or re-register) a job chain handle. Shared by both Create forms. */
 static s32 jc_register(u32 jc_ea, u32 entry_ea, u16 size_desc, u16 max_grab,
-                       const char* who, u32 spurs_ea, u32 revision)
+                       const char* who, u32 spurs_ea, u32 revision, u32 prio_ea)
 {
+    u8 spu_num = 0;
+    if (prio_ea && spurs_guest_range_valid(prio_ea, 8)) {
+        for (u8 i = 0; i < 8; ++i) {
+            if (vm_read8(prio_ea + i)) { spu_num = i; break; }
+        }
+    }
     for (int i = 0; i < MAX_JOBCHAINS; i++) {
         if (!s_jobchains[i].jc_ea || s_jobchains[i].jc_ea == jc_ea) {
             s_jobchains[i].jc_ea     = jc_ea;
@@ -2951,6 +2962,12 @@ static s32 jc_register(u32 jc_ea, u32 entry_ea, u16 size_desc, u16 max_grab,
             s_jobchains[i].max_grab  = max_grab;
             s_jobchains[i].run_count = 0;
             s_jobchains[i].resume_pc = 0;
+            s_jobchains[i].resume_return = 0;
+            s_jobchains[i].at_stop = 0;
+            s_jobchains[i].spu_num = spu_num;
+            _InterlockedExchange(&s_jobchains[i].kick_pending, 0);
+            _InterlockedExchange(&s_jobchains[i].restart, 0);
+            _InterlockedExchange(&s_jobchains[i].shutdown_requested, 0);
             /* SPU-side job libraries DMA these bytes; a host-only registry
              * makes cellSpursRunJobChain reject jmVer==0 with ERROR_PERM. */
             if (getenv("SPURS_JOB_ABI_STACK") || getenv("SPURS_JOB_KERNEL_MIRROR")) {
@@ -3010,7 +3027,7 @@ s32 cellSpursCreateJobChainWithAttribute(u64 spurs_ea, u64 jc_ea, u64 attr_ea)
 
     return jc_register((u32)jc_ea, entry, (u16)(sd_mg >> 16), (u16)(sd_mg & 0xFFFFu),
                        "CreateJobChainWithAttribute", (u32)spurs_ea,
-                       vm_read32((u32)attr_ea));
+                       vm_read32((u32)attr_ea), (u32)attr_ea + JCATTR_PRIORITY);
 }
 
 /* cellSpursCreateJobChain -- the no-attribute form, and the one the WWS job
@@ -3032,7 +3049,6 @@ s32 cellSpursCreateJobChain(u64 spurs_ea, u64 jc_ea, u64 entry_ea,
                             u64 prio_ea, u32 maxContention,
                             u32 autoRequestSpuCount)
 {
-    (void)spurs_ea;
     if (!jc_ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
 
     static int _n = 0;
@@ -3045,7 +3061,8 @@ s32 cellSpursCreateJobChain(u64 spurs_ea, u64 jc_ea, u64 entry_ea,
             jc_dump_commands("CreateJobChain", (u32)entry_ea, 16);
     }
     return jc_register((u32)jc_ea, (u32)entry_ea, (u16)sizeJobDescriptor,
-                       (u16)maxGrabbedJob, "CreateJobChain", (u32)spurs_ea, 1);
+                       (u16)maxGrabbedJob, "CreateJobChain", (u32)spurs_ea, 1,
+                       prio_ea <= UINT32_MAX ? (u32)prio_ea : 0);
 }
 
 /* ---------------------------------------------------------------------------
@@ -3316,7 +3333,7 @@ s32 cellSpursJobGuardReset(u64 guard_ea)
  * chain then gives up this pass rather than spinning the walker thread
  * forever). An unknown guard opens immediately -- a chain guarded by something
  * we never saw initialised must not deadlock the walker. */
-static int jg_wait(u32 ea, u32 chain_ea, u64 published_pc)
+static int jg_wait(u32 ea, u32 chain_ea, u64 published_pc, const volatile long* shutdown_requested)
 {
     const int native_abi = jc_native_abi_enabled();
     AcquireSRWLockExclusive(&s_jobguards_lock);
@@ -3325,6 +3342,10 @@ static int jg_wait(u32 ea, u32 chain_ea, u64 published_pc)
     if (native_abi) vm_write32(ea+0x30,1);
     const ULONGLONG start = GetTickCount64();
     for (;;) {
+        if (shutdown_requested && __atomic_load_n(shutdown_requested, __ATOMIC_ACQUIRE)) {
+            ReleaseSRWLockExclusive(&s_jobguards_lock);
+            return 0;
+        }
         if (native_abi && vm_read64(chain_ea) != published_pc) {
             ReleaseSRWLockExclusive(&s_jobguards_lock); return 2;
         }
@@ -3700,14 +3721,34 @@ static int jc_run_group(u32 chain, u32* pc, int* jobs, int native_abi, u64 publi
     return 1;
 }
 
-static void jc_execute(u32 entry_ea, u32 jc_ea, u32 size_desc, u32* resume_pc)
+static void jc_save_position(int slot, u32 pc, u32 ret_pc, int at_stop, u64 cmd)
 {
-    const int native_abi = jc_native_abi_enabled();
+    s_jobchains[slot].resume_pc = pc;
+    s_jobchains[slot].resume_return = ret_pc;
+    s_jobchains[slot].at_stop = at_stop;
+    s_jobchains[slot].stop_command = cmd;
+}
+
+static void jc_execute(int slot, int native_abi, int first_pass)
+{
+    const u32 jc_ea = s_jobchains[slot].jc_ea;
+    const u32 size_desc = s_jobchains[slot].size_desc;
+    const u32 entry_ea = s_jobchains[slot].entry_ea;
     u32 pc = entry_ea, ret_pc = 0;
     u64 published_pc = vm_read64(jc_ea);
     if (native_abi && published_pc && published_pc <= 0xFFFFFFFFull && !(published_pc & 7))
         pc = (u32)published_pc;
-    if (native_abi && *resume_pc) pc=*resume_pc;
+    if (s_jobchains[slot].resume_pc) {
+        const u32 saved = s_jobchains[slot].resume_pc;
+        /* Fixed lists run again when Run arrives after the previous walk.
+         * A Run coalesced during a walk only takes up newly published work. */
+        if (native_abi || !s_jobchains[slot].at_stop || !first_pass ||
+            vm_read64(saved) != s_jobchains[slot].stop_command) {
+            pc = saved;
+            if (!native_abi) ret_pc = s_jobchains[slot].resume_return;
+        }
+    }
+    u32 idle_pc = pc;
     int jobs = 0;
     /* Bound IDLE steps, not total steps. A SPURS job chain is frequently a
      * SERVICE LOOP -- guard, job, sync, next, repeat -- and is meant to run for
@@ -3719,6 +3760,7 @@ static void jc_execute(u32 entry_ea, u32 jc_ea, u32 size_desc, u32* resume_pc)
     int idle = 0;
     for (;; idle++) {
         if (idle > 4096) break;
+        if (!native_abi && __atomic_load_n(&s_jobchains[slot].shutdown_requested, __ATOMIC_ACQUIRE)) return;
         const u64 requested_pc = vm_read64(jc_ea);
         if (native_abi && requested_pc != published_pc) {
             if (jc_getenv("SPURS_JOB_TRACE"))
@@ -3728,7 +3770,7 @@ static void jc_execute(u32 entry_ea, u32 jc_ea, u32 size_desc, u32* resume_pc)
             published_pc = requested_pc;
             pc = (u32)requested_pc; ret_pc = 0; idle = 0;
         }
-        if (native_abi) *resume_pc=pc;
+        if (native_abi) s_jobchains[slot].resume_pc = pc;
         u64 cmd = vm_read64(pc);
         u32 op  = (u32)(cmd & 7);
         u32 ext = (u32)(cmd & 127);
@@ -3782,7 +3824,7 @@ static void jc_execute(u32 entry_ea, u32 jc_ea, u32 size_desc, u32* resume_pc)
              * completion into one event per pass leaves it waiting for
              * completions that, from its point of view, never arrive. */
             jc_signal_done(jc_ea, idx);
-            pc += 8; continue;
+            pc += 8; idle_pc = pc; continue;
         }
         if (op == 6) {                              /* JOBLIST */
             /* CellSpursJobList: BE count, descriptor stride, u64 EA.
@@ -3831,6 +3873,7 @@ static void jc_execute(u32 entry_ea, u32 jc_ea, u32 size_desc, u32* resume_pc)
                                     (u32)(vm_read64(n) & 127), list_begin, list_begin);
                 }
                 idle = 0;
+                idle_pc = pc;
                 continue; /* all real work joined before the next command */
             }
             for (u32 n = 0; n < count; ++n) {
@@ -3841,14 +3884,15 @@ static void jc_execute(u32 entry_ea, u32 jc_ea, u32 size_desc, u32* resume_pc)
             if (list_begin) ps3_ft_span(PS3_FT_CHAIN_LIST, GetCurrentThreadId(), jc_ea, count,
                                         list_begin, ps3_ft_now());
             idle = 0;
-            pc += 8; continue;
+            pc += 8; idle_pc = pc; continue;
         }
         if (op == 1) { pc = (u32)(cmd & ~7ull); continue; }   /* RESET_PC */
         if (op == 3) { pc = (u32)(cmd & ~7ull); continue; }   /* NEXT     */
         if (op == 4) { ret_pc = pc + 8; pc = (u32)(cmd & ~7ull); continue; }  /* CALL */
         if (op == 7) {
             if (ext == (7 | (15 << 3))) {                     /* END */
-                if (native_abi) *resume_pc=pc+8;
+                if (native_abi) s_jobchains[slot].resume_pc = pc + 8;
+                else jc_save_position(slot, pc, ret_pc, 1, cmd);
                 if (spurs_chain_log_full || ps3_log_sample(&spurs_chain_end_samples, 32))
                     printf("[cellSpurs] chain 0x%08X: END after %d job(s) pc=%08X cmd=%016llX\n",
                            jc_ea, jobs, pc, (unsigned long long)cmd);
@@ -3856,21 +3900,29 @@ static void jc_execute(u32 entry_ea, u32 jc_ea, u32 size_desc, u32* resume_pc)
                 return;
             }
             if (ext == (7 | (14 << 3))) {                     /* RET */
-                if (!ret_pc) return;
+                if (!ret_pc) {
+                    if (!native_abi) jc_save_position(slot, pc, 0, 1, cmd);
+                    return;
+                }
                 pc = ret_pc; ret_pc = 0; continue;
             }
             if (ext == (7 | (0 << 3))) {                      /* ABORT */
                 printf("[cellSpurs] chain 0x%08X: ABORT\n", jc_ea);
+                if (!native_abi) jc_save_position(slot, pc, ret_pc, 1, cmd);
                 return;
             }
         }
         if (op == 7 && ext == (7 | (1 << 3))) {           /* GUARD */
             u32 g_ea = (u32)(cmd & ~127ull);
             const uint64_t guard_begin = PS3_FT_ON() ? ps3_ft_now() : 0;
-            int wait_result = jg_wait(g_ea, jc_ea, published_pc);
+            int wait_result = jg_wait(g_ea, jc_ea, published_pc,
+                                      native_abi ? NULL : &s_jobchains[slot].shutdown_requested);
             if (guard_begin) ps3_ft_span(PS3_FT_CHAIN_GUARD, GetCurrentThreadId(), jc_ea, g_ea,
                                         guard_begin, ps3_ft_now());
-            if (!wait_result) return;
+            if (!wait_result) {
+                if (!native_abi) jc_save_position(slot, pc, ret_pc, 0, 0);
+                return;
+            }
             if (wait_result == 2) continue;              /* SPU published a new PC */
             pc += 8; continue;
         }
@@ -3878,6 +3930,7 @@ static void jc_execute(u32 entry_ea, u32 jc_ea, u32 size_desc, u32* resume_pc)
          * FLUSH(5) / SET_LABEL */
         pc += 8;
     }
+    if (!native_abi) jc_save_position(slot, idle_pc, ret_pc, 0, 0);
     printf("[cellSpurs] chain 0x%08X: 4096 commands with no job run after %d "
            "job(s) pc=%08X last=%016llX -- malformed?\n",
            jc_ea, jobs, pc, (unsigned long long)vm_read64(pc));
@@ -3902,19 +3955,27 @@ static DWORD WINAPI jc_thread(LPVOID p)
      * Confirms timing-vs-never before committing to the async rewrite. */
     { const char* d = getenv("SPURS_JC_DELAY");
       if (d && *d) Sleep((unsigned)atoi(d)); }
-    for (;;) {
-        _InterlockedExchange(&s_jobchains[slot].kick_pending,0);
-        jc_execute(s_jobchains[slot].entry_ea, s_jobchains[slot].jc_ea,
-                   s_jobchains[slot].size_desc,&s_jobchains[slot].resume_pc);
-        _InterlockedExchange(&s_jobchains[slot].running,0);
-        if (!_InterlockedExchange(&s_jobchains[slot].kick_pending,0)) break;
-        /* A concurrent Run may already have acquired the idle slot and
-         * spawned the replacement worker. Never run two walkers together. */
-        if (_InterlockedCompareExchange(&s_jobchains[slot].running,1,0)!=0) break;
+    const u32 jc_ea = s_jobchains[slot].jc_ea;
+    const int native_abi = jc_native_abi_enabled();
+    if (!native_abi) {
+        extern void spurs_job_set_spu_num(uint32_t);
+        spurs_job_set_spu_num(s_jobchains[slot].spu_num);
+    }
+    for (int first_pass = 1;; first_pass = 0) {
+        _InterlockedExchange(&s_jobchains[slot].kick_pending, 0);
+        if (!native_abi && _InterlockedExchange(&s_jobchains[slot].restart, 0))
+            jc_save_position(slot, 0, 0, 0, 0);
+        jc_execute(slot, native_abi, first_pass);
+        /* Read pending without clearing it: if another Run claimed the
+         * walker slot, that worker owns the signal. */
+        _InterlockedExchange(&s_jobchains[slot].running, 0);
+        if (!__atomic_load_n(&s_jobchains[slot].kick_pending, __ATOMIC_ACQUIRE) ||
+            _InterlockedCompareExchange(&s_jobchains[slot].running, 1, 0) != 0)
+            break;
     }
     /* Tell the application the chain is done. Without this the walk finishes
      * in silence and a thread waiting on the attached queue never runs again. */
-    jc_signal_done(s_jobchains[slot].jc_ea, -1);
+    jc_signal_done(jc_ea, -1);
     spu_workload_clear_job_cache();
     spurs_job_release_thread_context();
     return 0;
@@ -3947,10 +4008,10 @@ static s32 jc_start(u64 jc_ea, const char* who)
             jc_dump_commands(who, s_jobchains[i].entry_ea, 16);
         }
         if (s_off || !s_jobchains[i].entry_ea) return CELL_OK;
-        if (jc_getenv("SPURS_JOB_KERNEL_MIRROR") || jc_getenv("SPURS_JOB_ABI_STACK"))
-            _InterlockedExchange(&s_jobchains[i].kick_pending,1);
-        /* Coalesce: a chain already being walked must not start twice. */
+        _InterlockedExchange(&s_jobchains[i].kick_pending, 1);
+        /* A busy walker takes up the pending Run without starting twice. */
         if (_InterlockedCompareExchange(&s_jobchains[i].running, 1, 0) == 0) {
+            _InterlockedExchange(&s_jobchains[i].shutdown_requested, 0);
             const char* persistent = jc_getenv("SPURS_CHAIN_WORKERS");
             if (persistent && persistent[0] && persistent[0] != '0') {
                 if (!spurs_chain_worker_submit((unsigned)i, jc_thread))
@@ -3958,7 +4019,7 @@ static s32 jc_start(u64 jc_ea, const char* who)
             } else {
                 HANDLE th = CreateThread(NULL, 1u << 20, jc_thread, (LPVOID)(intptr_t)i, 0, NULL);
                 if (th) { ps3_set_thread_name(th, "SPURS chain %08X", s_jobchains[i].jc_ea); CloseHandle(th); }
-                else s_jobchains[i].running = 0;
+                else _InterlockedExchange(&s_jobchains[i].running, 0);
             }
         }
         return CELL_OK;
@@ -4017,7 +4078,13 @@ s32 cellSpursShutdownJobChain(u64 jc_ea)
     if (PS3_LOG_FIRST(_n, 8)) printf("[cellSpurs] ShutdownJobChain(jc=0x%08X)\n", (u32)jc_ea);
     for (int i = 0; i < MAX_JOBCHAINS; i++) {
         if (s_jobchains[i].jc_ea == (u32)jc_ea) {
-            s_jobchains[i].running = 0;   /* stop the walker; Join can now succeed */
+            if (jc_native_abi_enabled()) {
+                _InterlockedExchange(&s_jobchains[i].running, 0);
+            } else {
+                _InterlockedExchange(&s_jobchains[i].kick_pending, 0);
+                _InterlockedExchange(&s_jobchains[i].restart, 1);
+                _InterlockedExchange(&s_jobchains[i].shutdown_requested, 1);
+            }
             return CELL_OK;
         }
     }
@@ -4040,13 +4107,14 @@ s32 cellSpursJoinJobChain(u64 jc_ea)
      * so that frame's data was never written at all. */
     for (int i = 0; i < MAX_JOBCHAINS; i++) {
         if (s_jobchains[i].jc_ea != (u32)jc_ea) continue;
-        while (s_jobchains[i].running) {
+        while (__atomic_load_n(&s_jobchains[i].running, __ATOMIC_ACQUIRE)) {
 #ifdef _WIN32
             Sleep(0);
 #else
             usleep(0);
 #endif
         }
+        if (!jc_native_abi_enabled()) _InterlockedExchange(&s_jobchains[i].restart, 1);
     }
     return CELL_OK;
 }
