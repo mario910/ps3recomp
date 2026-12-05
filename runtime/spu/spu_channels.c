@@ -221,6 +221,14 @@ void spu_stop(spu_context* ctx)
 
 SPU_THREAD_LOCAL unsigned g_spu_run_serial;
 
+/* Raw SPUs stop through the run thread's halt landing pad. */
+static void spu_honour_stop_request(spu_context* ctx)
+{
+    if (!__atomic_load_n(&ctx->stop_request, __ATOMIC_ACQUIRE)) return;
+    ctx->status = SPU_STATUS_STOPPED;
+    spu_halt(ctx);
+}
+
 /* Run a lifted SPU entry with a halt landing pad. Returns 1 if the job halted
  * (via spu_halt), 0 if it returned normally. */
 int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
@@ -950,8 +958,10 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
          * by paths that do not wake a stalled writer. A raw SPU's local store
          * is the guest window, not its own buffer. */
         if (ctx->ls != ctx->ls_store)
-            while (ctx->ch_out_mbox.count >= SPU_MBOX_DEPTH && ctx->status != SPU_STATUS_STOPPED)
+            while (ctx->ch_out_mbox.count >= SPU_MBOX_DEPTH && ctx->status != SPU_STATUS_STOPPED) {
+                spu_honour_stop_request(ctx);
                 Sleep(0);
+            }
         spu_channel_write(&ctx->ch_out_mbox, v);
         /* SPU_DBG_MBOX=1: depth after the write. The image-1 SPUs publish their
          * LS work buffer here (LS 0x11D4) and then poll it, and the guest sets
@@ -1137,9 +1147,11 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
     yz_lockstep_block_begin(ctx);          /* release the run token before the OS wait */
     {
         unsigned long long start = GetTickCount64(), next_hb = 2000;
-        while (!spu_ch_ready(ctx, channel)) {
+        while (!spu_ch_ready(ctx, channel) &&
+               !__atomic_load_n(&ctx->stop_request, __ATOMIC_ACQUIRE)) {
             AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
-            if (!spu_ch_ready(ctx, channel))
+            if (!spu_ch_ready(ctx, channel) &&
+                !__atomic_load_n(&ctx->stop_request, __ATOMIC_ACQUIRE))
                 SleepConditionVariableSRW((CONDITION_VARIABLE*)&ctx->ch_wait_cv,
                                           (SRWLOCK*)&ctx->ch_wait_lock, 10, 0);
             ReleaseSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
@@ -1156,6 +1168,7 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
     }
     yz_lockstep_block_end(ctx);            /* rejoin the rotation, reacquire the token */
     if (ft_t0) spu_ft_wait_span(ctx, channel, ft_t0);
+    spu_honour_stop_request(ctx);
     ctx->status = SPU_STATUS_RUNNING;
 }
 
@@ -1164,6 +1177,7 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
  * ===========================================================================*/
 u128 spu_rdch(spu_context* ctx, uint32_t channel)
 {
+    spu_honour_stop_request(ctx);
     { static int s_c = -1; if (s_c < 0) { const char* e = getenv("SPU_CHHIST"); s_c = e ? (atoi(e) > 0 ? atoi(e) : 2000) : 0; }
       if (s_c) { static unsigned long long r[128]; static unsigned long long n;
           r[channel & 127]++;
@@ -1256,6 +1270,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
  * ===========================================================================*/
 uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
 {
+    spu_honour_stop_request(ctx);
     /* SPU_WHOPOLLS=<n>: rchcnt/park accounting PER SPU, printed every n calls
      * with the pc each SPU is sitting at.
      *

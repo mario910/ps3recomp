@@ -261,7 +261,7 @@ static void raw_spu_run(raw_spu* s)
 
     /* Stopped from outside (SPU_RunCntl = 0, see raw_spu_stop): no stop
      * code, no stop-and-signal interrupt -- just a stopped SPU. */
-    if (c->stop_request) {
+    if (__atomic_load_n(&c->stop_request, __ATOMIC_ACQUIRE)) {
         c->status = SPU_STATUS_STOPPED;
         publish(s);
         fprintf(stderr, "[spu-raw] spu%u stopped by RunCntl at pc=0x%05X\n",
@@ -313,7 +313,7 @@ static void raw_spu_stop(raw_spu* s)
     spu_context* c = s->ctx;
     if (!c) return;
     if (!s->started) { c->status = SPU_STATUS_STOPPED; return; }
-    c->stop_request = 1;
+    __atomic_store_n(&c->stop_request, 1, __ATOMIC_RELEASE);
     spu_ch_wake(c);
     for (int i = 0; i < 20000 && s->started; i++) {   /* up to ~4 s */
         spu_ch_wake(c);
