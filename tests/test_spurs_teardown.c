@@ -11,6 +11,14 @@
 #include "../libs/spurs/cellSpurs.c"
 #undef spu_workload_dispatch_async
 #include <assert.h>
+
+/* Guest queue sends are outside these SPURS scheduler tests. */
+int sys_event_queue_push_by_id(uint32_t id, uint64_t source, uint64_t a, uint64_t b, uint64_t c)
+{
+    (void)id; (void)source; (void)a; (void)b; (void)c;
+    abort();
+}
+
 #include <stdatomic.h>
 #include "../runtime/spu/spu_coherency.h"
 void (*g_rsx_main_release_hook)(uint32_t line);   /* libs/video/rsx_commands.c (#729) */

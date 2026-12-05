@@ -7,6 +7,21 @@
 #include "../libs/spurs/cellSpurs.c"
 #include <assert.h>
 
+/* Guest queue sends are outside these SPURS scheduler tests. */
+int sys_event_queue_push_by_id(uint32_t id, uint64_t source, uint64_t a, uint64_t b, uint64_t c)
+{
+    (void)id; (void)source; (void)a; (void)b; (void)c;
+    abort();
+}
+unsigned long long ps3_ms_now(void) { return GetTickCount64(); }
+void ydkj_wake_all_event_flags(void) {}
+uint64_t spurs_pm_build_context(uint8_t* ls, uint32_t ts, uint32_t id, uint32_t spu, uint32_t tag)
+{
+    (void)ls; (void)ts; (void)id; (void)spu; (void)tag;
+    abort();
+}
+
+
 uint8_t* vm_base;
 uint32_t ppu_vm_size = 0x20000;
 uint32_t g_ww_lo, g_ww_hi, g_barrier_sync_watch;

@@ -1,6 +1,14 @@
 /* cellSpurs argument limits. Manufactured policy module only, no game code. */
 #include "../libs/spurs/cellSpurs.c"
 #include <assert.h>
+
+/* Guest queue sends are outside these SPURS scheduler tests. */
+int sys_event_queue_push_by_id(uint32_t id, uint64_t source, uint64_t a, uint64_t b, uint64_t c)
+{
+    (void)id; (void)source; (void)a; (void)b; (void)c;
+    abort();
+}
+
 #include <stdatomic.h>
 #include "../runtime/spu/spu_coherency.h"
 
