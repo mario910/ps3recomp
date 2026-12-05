@@ -2583,6 +2583,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 s_fifo_getoff += 4 + count * 4;
                 continue;
             }
+            int legacy_vp_run = 0;
+            if (legacy_live && type == 0 && count <= 33 && count &&
+                (subch == 0 || (subch == 1 && !s1_2d)) &&
+                ((s_fifo_getoff + 4) >> 20) == ((s_fifo_getoff + count * 4) >> 20)) {
+                const u32 dea = gcm_io2ea(s_fifo_getoff + 4);
+                if (dea)
+                    legacy_vp_run = rsx_process_vp_run(&s_state, method, vm_base + dea, count);
+            }
             for (u32 i = 0; i < count; i++) {
                 u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
                 if (!dea) break;
@@ -2738,7 +2746,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                             vm_write32(GCM_CONTROL_GUEST_ADDR + 4, s_fifo_getoff + 4 + count * 4);
                         atomic_thread_fence(memory_order_release);
                     }
-                    if (legacy_live || gcm_legacy_method_has_effect(m))
+                    if (!legacy_vp_run && (legacy_live || gcm_legacy_method_has_effect(m)))
                         rsx_process_method(&s_state, m, vm_read32(dea));
                     /* NV406E_SET_REFERENCE: queue the fence value for PACED
                      * publication (gcm_ref_publish below) instead of letting a

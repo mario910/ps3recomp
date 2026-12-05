@@ -224,7 +224,7 @@ int main(int argc,char** argv)
     enum { PLANS = 6000, MAXV = 200 };
     static rsx_vertex_ref refs[MAXV];
     static u8 inl[8192];
-    int stable = 0, divided = 0;
+    int stable = 0, divided = 0, fetched = 0;
     for(u32 l=0;l<2;l++)for(u32 i=0;i<GUEST;i++)guest[l][i]=(u8)(i*13+i/17+l*91);
     for(u32 i=0;i<sizeof inl;i++)inl[i]=(u8)(i*31+i/7);
     if(argc==2 && !strcmp(argv[1],"--bench"))return benchmark();

@@ -176,6 +176,7 @@ typedef struct {
     u32 w, h;
     u32 handle;
     u32 snapshot;          /* sampleable copy, or 0                        */
+    u32 snap_w, snap_h;    /* the region that copy holds                    */
     int cleared;
     int had_write;
     int snapshot_valid;
@@ -978,15 +979,22 @@ static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
  * a depth-WRITING draw: a write-enable bit alone does not prove the pass
  * produced a usable depth map, and a clear-only zeta falls through to guest
  * memory instead (rsx_live_draw.c:6016-6018, 6265-6269). */
-static u32 eng_zdepth_snapshot(u32 slot)
+static u32 eng_zdepth_snapshot(u32 slot, u32 tex_w, u32 tex_h)
 {
     eng_zdepth* z = &g.zdepths[slot];
     if (!z->handle || !z->had_write) return 0;
-    if (z->snapshot_valid && z->snapshot) return z->snapshot;
+    const u32 w = tex_w && tex_w < z->w ? tex_w : z->w;
+    const u32 h = tex_h && tex_h < z->h ? tex_h : z->h;
+    if (z->snapshot_valid && z->snapshot && z->snap_w == w && z->snap_h == h)
+        return z->snapshot;
     if (!g.be->depth_snapshot) return 0;
-    const u32 tex = g.be->depth_snapshot(g.be->user, z->handle, z->w, z->h);
+    const u32 tex = g.be->depth_snapshot(g.be->user, z->handle, w, h);
     if (!tex) return 0;
+    if (z->snapshot && z->snapshot != tex && g.be->texture_release)
+        g.be->texture_release(g.be->user, z->snapshot);
     z->snapshot = tex;
+    z->snap_w = w;
+    z->snap_h = h;
     z->snapshot_valid = 1;
     return tex;
 }
@@ -1964,7 +1972,8 @@ static u64 eng_fp_debug_hash(const u8* fp_uc, u32 fp_size)
 static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
                             const rsx_be_render_state* rs,
                             rsx_be_format rt_fmt, u32 rt_count, int* out_fixed,
-                            u32* out_tex_used, u64* out_fp_hash,const eng_program_pair* pair, u32 vtex_mask)
+                            u32* out_tex_used, u64* out_fp_hash,const eng_program_pair* pair, u32 vtex_mask,
+                            const rsx_dsp_surface* surface)
 {
     *out_fixed = 1;
     *out_tex_used = 0;
@@ -1976,6 +1985,9 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     const int fixed = !(pair?pair->valid:eng_guest_programs(&vp_uc, &vp_instrs, &fp_uc, &fp_size));
     if(pair){vp_uc=pair->vp;vp_instrs=pair->vp_instrs;fp_uc=pair->fp;fp_size=pair->fp_size;}
 
+    const u32 wpos_grid[] = {surface->aa_sx ? surface->aa_sx : 1u,
+                             surface->aa_sy ? surface->aa_sy : 1u};
+    const int wpos_scaled = wpos_grid[0] > 1u || wpos_grid[1] > 1u;
     const u32 fp_ctrl  = rsx_dsp_shader_control(&g.rsx);
     const u32 srgb_output = !fixed && rsx_fp_srgb_output_enabled(
         rsx_dsp_reg(&g.rsx, 0x1FECu), fp_ctrl,
@@ -2057,6 +2069,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
         key = eng_fnv1a(&vtex_mask, sizeof vtex_mask, key);
         key = eng_fnv1a(&unnorm_mask, sizeof unnorm_mask, key);
         if (unnorm_mask) key = eng_fnv1a(unnorm_dim, sizeof unnorm_dim, key);
+        if (wpos_scaled) key = eng_fnv1a(wpos_grid, sizeof wpos_grid, key);
     }
     key = eng_fnv1a(&layout->mask, sizeof layout->mask, key);
     key = eng_fnv1a(&layout->stride, sizeof layout->stride, key);
@@ -2099,6 +2112,9 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
                 shadow_mask ? shadow : NULL, gamma_masks, expand_units ? expand_masks : NULL,
                 s_ps_hlsl, sizeof s_ps_hlsl, &nconst);
         if (fi > 0 && nconst != g.fp_constants.count) fi = -1;
+        if (fi > 0 && wpos_scaled &&
+            rsx_fp_apply_wpos_grid(s_ps_hlsl, sizeof s_ps_hlsl, wpos_grid[0], wpos_grid[1]) < 0)
+            fi = -1;
         if (fi > 0 && rsx_fp_apply_unnorm_scale(s_ps_hlsl, sizeof s_ps_hlsl, unnorm_mask,
                                                 (const u32 (*)[2])unnorm_dim, cube_mask | vol_mask) < 0)
             fi = -1;
@@ -2549,7 +2565,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
              * linear A8R8G8B8 its GPU copy; anything else goes through
              * guest memory. */
             if (base_fmt == RSX_TEX_FMT_DEPTH24_D8 && current_zslot != (u32)zsrc) {
-                const u32 snap = eng_zdepth_snapshot((u32)zsrc);
+                const u32 snap = eng_zdepth_snapshot((u32)zsrc, t.width, t.height);
                 if (snap) { textures[u] = snap; continue; }
             }
             const u32 view = eng_zdepth_color_view((u32)zsrc, &t);
@@ -2635,7 +2651,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
             for (u32 i = 0; i < g.n_zdepths; i++)
                 if (g.zdepths[i].location == t.location &&
                     g.zdepths[i].offset == t.offset && current_zslot != i) {
-                    const u32 snap = eng_zdepth_snapshot(i);
+                    const u32 snap = eng_zdepth_snapshot(i, t.width, t.height);
                     if (snap) textures[u] = snap;
                     break;
                 }
@@ -3076,7 +3092,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
     const u32 pipeline = eng_pipeline_get(&layout, &rs,
                                           eng_surface_format(sf.color_format),
                                           n_targets, &pipeline_is_fixed, &tex_used,
-                                          &fp_hash,pair, vertex_units);
+                                          &fp_hash,pair, vertex_units, &sf);
     if (!pipeline) return;
     if (fp_hash && eng_debug_fp(fp_hash, pipeline)) return;
     eng_profile_step(&profile_at,&profile_ns[2]);
