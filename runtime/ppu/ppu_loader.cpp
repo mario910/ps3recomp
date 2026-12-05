@@ -2246,6 +2246,10 @@ void vm_write32(uint64_t a, uint32_t v) { barrier_watch_hit((uint32_t)a, v, 4, _
 #endif
     { uint32_t _v = v;
       v = __builtin_bswap32(v); VM_WRITE_COH(a, &v, 4);
+      if (__builtin_expect((uint32_t)a == VM_HLE_INJECT_BASE + 0x2000u, 0)) {
+          extern void cellGcm_put_on_store(void);
+          cellGcm_put_on_store();
+      }
 #ifdef _WIN32
       /* A thread blocked in a registered usleep wait site polls this word. */
       if (__builtin_expect((uint32_t)a == g_ppu_wake_ea[0] || (uint32_t)a == g_ppu_wake_ea[1], 0)) {

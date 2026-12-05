@@ -51,7 +51,7 @@ int main(void)
     /* The plain case: request, execute, tick, deliver. */
     cellGcmResetFlipStatus();
     assert(cellGcmGetFlipStatus() == CELL_GCM_FLIP_STATUS_WAITING);
-    complete_direct_flip();
+    cellGcmTickFlip();
     ppu_gcm_pump();
     assert(flips == 0 && cellGcmGetFlipStatus() == CELL_GCM_FLIP_STATUS_WAITING);
     flip_executed();

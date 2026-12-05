@@ -16,6 +16,7 @@
 #include "../../runtime/memory/vm.h"    /* VM_HLE_INJECT_BASE */
 #include "../../runtime/spu/spu_coherency.h" /* the blit row copy's reservation bookkeeping */
 #include "rsx_frame_boundary.h"
+#include "ps3emu/guest_host_thread.h"
 #include "rsx_commands.h"                    /* rsx_state, rsx_process_command_buffer */
 #include "rsx_morton2d.h"
 #include "../../include/ps3emu/guest_call.h" /* g_ps3_guest_caller for direct handler dispatch */
@@ -283,6 +284,9 @@ static CellGcmSecondVHandler s_second_v_handler = NULL;
 
 /* Flip timing */
 static u64 s_last_flip_time = 0;
+uint64_t ps3_system_time_us(void);
+static int s_flip_pacing = -1;
+static void gcm_flip_adaptive_poll(void);
 
 /* VBlank counter (incremented on each flip as approximation) */
 static u32 s_vblank_count = 0;
@@ -549,7 +553,7 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
     s_user_handler = NULL;
     s_second_v_handler = NULL;
     s_second_v_handler_opd = 0;
-    s_last_flip_time = get_timestamp_ns();
+    __atomic_store_n(&s_last_flip_time, ps3_system_time_us(), __ATOMIC_RELAXED);
     s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
     s_flip_mode = CELL_GCM_DISPLAY_VSYNC;
     s_debug_level = CELL_GCM_DEBUG_LEVEL0;
@@ -699,8 +703,10 @@ void cellGcmSetWaitFlip(void)
 #ifdef _WIN32
     __declspec(dllimport) void __stdcall Sleep(unsigned long);
 #endif  /* elsewhere: runtime/platform/win32_compat.h */
-    for (int i = 0; i < 64 && s_flip_status == CELL_GCM_FLIP_STATUS_WAITING; i++)
+    for (int i = 0; i < 64 && s_flip_status == CELL_GCM_FLIP_STATUS_WAITING; i++) {
+        if (__atomic_load_n(&s_flip_pacing, __ATOMIC_RELAXED) != 0) gcm_flip_adaptive_poll();
         Sleep(1);
+    }
     /* A flip still WAITING after the bound is left to the tick. Forcing DONE
      * here skipped its completion: the tick only completes WAITING flips, so
      * the flip handler never ran for it, and inFAMOUS 2, whose handler writes
@@ -739,6 +745,7 @@ u32 cellGcmGetFlipStatus(void)
       if (getenv("FLIP_DBG") && PS3_LOG_FIRST(n, 24))
           fprintf(stderr, "[FLIP] GetFlipStatus -> %u (0=DONE 1=WAITING)%c",
                   s_flip_status, 10); }
+    if (__atomic_load_n(&s_flip_pacing, __ATOMIC_RELAXED) != 0) gcm_flip_adaptive_poll();
     return s_flip_status;
 }
 
@@ -774,6 +781,45 @@ static atomic_flag s_gcm_pumping = ATOMIC_FLAG_INIT;
 #define GCM_PUMP_LEAVE()     atomic_flag_clear_explicit(&s_gcm_pumping, memory_order_release)
 #endif
 
+#define GCM_FLIP_PERIOD_NS 16666667ull
+static int s_flip_done_any;
+static u64 s_flip_done_ns;
+static u64 (*s_flip_clock)(void) = get_timestamp_ns;
+
+static int gcm_flip_adaptive(void)
+{
+    int adaptive = __atomic_load_n(&s_flip_pacing, __ATOMIC_RELAXED);
+    if (adaptive < 0) {
+        const char* mode = getenv("PS3RECOMP_GCM_FLIP_PACING");
+        adaptive = mode && !strcmp(mode, "adaptive");
+        __atomic_store_n(&s_flip_pacing, adaptive, __ATOMIC_RELAXED);
+    }
+    return adaptive;
+}
+
+/* Called with the flip sequence lock held. */
+static void gcm_flip_completed(void)
+{
+    s_flip_tick_seq = s_flip_req_seq;
+    __atomic_store_n(&s_last_flip_time, ps3_system_time_us(), __ATOMIC_RELAXED);
+}
+
+static void gcm_flip_adaptive_poll(void)
+{
+    if (!gcm_flip_adaptive()) return;
+    FLIP_LOCK();
+    const u64 now = s_flip_clock();
+    const int due = !s_flip_done_any || now - s_flip_done_ns >= GCM_FLIP_PERIOD_NS;
+    const int complete = due && s_flip_status == CELL_GCM_FLIP_STATUS_WAITING && gcm_flip_executed_take();
+    if (complete) {
+        gcm_flip_completed();
+        s_flip_done_ns = now;
+        s_flip_done_any = 1;
+    }
+    FLIP_UNLOCK();
+    if (complete) GCM_PENDING_SET(2);
+}
+
 /* Called by the vblank ticker thread. NO guest code -- advance the vblank count
  * and mark a vblank+flip tick pending for the main thread to deliver. */
 static u32 s_fifo_getoff;   /* tentative: defined below */
@@ -781,6 +827,11 @@ static u32 s_fifo_getoff;   /* tentative: defined below */
 void cellGcm_request_tick(void)
 {
     s_vblank_count++;
+    if (gcm_flip_adaptive()) {
+        GCM_PENDING_SET(1);
+        gcm_flip_adaptive_poll();
+        return;
+    }
     /* GCM_FLIP_NEEDS_FIFO=1: only mark a flip pending once the walker has
      * actually consumed up to `put`.
      *
@@ -796,7 +847,7 @@ void cellGcm_request_tick(void)
       if (need) {
           u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
           const int flip = s_fifo_getoff == put;
-          if (flip) { FLIP_LOCK(); s_flip_tick_seq = s_flip_req_seq; FLIP_UNLOCK(); }
+          if (flip) { FLIP_LOCK(); gcm_flip_completed(); FLIP_UNLOCK(); }
           GCM_PENDING_SET(flip ? 3 : 1);
           return;
       } }
@@ -807,12 +858,56 @@ void cellGcm_request_tick(void)
      * was still waiting to execute. Flips that never went through the stream
      * are unaffected. The completion is stamped with the flip requested last
      * (see ppu_gcm_pump). */
-    if (gcm_flip_executed_take()) {
-        FLIP_LOCK(); s_flip_tick_seq = s_flip_req_seq; FLIP_UNLOCK();
+    FLIP_LOCK();
+    const int complete = s_flip_status == CELL_GCM_FLIP_STATUS_WAITING && gcm_flip_executed_take();
+    if (complete) gcm_flip_completed();
+    FLIP_UNLOCK();
+    if (complete) {
         GCM_PENDING_SET(3);
     } else {
         GCM_PENDING_SET(1);
     }
+}
+
+/* If requested, deliver the callbacks on a host thread with a guest PPU stack. */
+void ppu_gcm_pump(void);
+static unsigned long s_gcm_intr_tid;
+
+static void gcm_intr_main(void* unused)
+{
+    (void)unused;
+    __atomic_store_n(&s_gcm_intr_tid, (unsigned long)GetCurrentThreadId(), __ATOMIC_RELEASE);
+    for (;;) {
+        ppu_gcm_pump();
+#ifdef _WIN32
+        Sleep(1);
+#else
+        usleep(250);
+#endif
+    }
+}
+
+static int gcm_defer_to_interrupt_thread(void)
+{
+    static int enabled = -1;
+    int mode = __atomic_load_n(&enabled, __ATOMIC_RELAXED);
+    if (mode < 0) {
+        const char* setting = getenv("GCM_HANDLER_THREAD");
+        mode = setting && *setting && *setting != '0';
+        __atomic_store_n(&enabled, mode, __ATOMIC_RELAXED);
+    }
+    if (!mode || (unsigned long)GetCurrentThreadId() ==
+                  __atomic_load_n(&s_gcm_intr_tid, __ATOMIC_ACQUIRE)) return 0;
+
+    static int started;
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&started, &expected, 1, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED) &&
+        ps3_guest_host_thread_start(gcm_intr_main, NULL) != 0) {
+        __atomic_store_n(&started, 0, __ATOMIC_RELEASE);
+        return 0;
+    }
+    return 1;
 }
 
 /* Deliver pending handlers on the calling host thread. Serialize the entire
@@ -828,6 +923,7 @@ void ppu_gcm_pump(void)
      * pending for the next pump. The serialized exchange below still owns
      * delivery, including user command zero, recursion and competing pumps. */
     if (!GCM_PENDING_PEEK() && !GCM_USER_PENDING_PEEK()) return;
+    if (gcm_defer_to_interrupt_thread()) return;
     if (!GCM_PUMP_TRY_ENTER()) return;
     long p = (long)GCM_PENDING_TAKE();
     u64 user = GCM_USER_PENDING_TAKE();
@@ -895,11 +991,12 @@ void cellGcmTickVBlank(void) { s_vblank_count++; GCM_PENDING_SET(1); }
  * the callback IS the flip interrupt -- no flip, no callback. */
 void cellGcmTickFlip(void)
 {
+    if (gcm_flip_adaptive()) { gcm_flip_adaptive_poll(); return; }
     /* Same rule as cellGcm_request_tick: a flip still ahead of the drain has
      * not happened yet. */
     FLIP_LOCK();
     const int waiting = s_flip_status == CELL_GCM_FLIP_STATUS_WAITING && gcm_flip_executed_take();
-    if (waiting) s_flip_tick_seq = s_flip_req_seq;
+    if (waiting) gcm_flip_completed();
     FLIP_UNLOCK();
     if (waiting) GCM_PENDING_SET(2);
 }
@@ -944,6 +1041,9 @@ unsigned long long ps3_ms_now(void)
 static u32 s_sema_offset = 0;   /* NV406E semaphore offset (label window) */
 static int s_sema_blocked_pass = 0;   /* this drain stopped on a semaphore acquire */
 static int s_park_pass = 0;           /* this drain stopped on a self-JUMP park */
+static u32 park_off, park_put;
+static int park_active;
+static unsigned long long park_since;
 /* Backlog past which the drain stops honouring one-flip-per-tick and
  * catches up instead. Sized well above a frame's command list so a
  * title that keeps up never sees this path. */
@@ -1573,8 +1673,28 @@ static inline u32 gcm_io_view_lookup(u32 ea, u32* room)
     return 0xFFFFFFFFu;
 }
 
+static int s_spu_put_kick = -1, s_ppu_put_kick = -1;
+static _Atomic unsigned long long s_spu_put_kicks, s_ppu_put_kicks;
+static void gcm_walker_wake(void);
+
+static int gcm_put_kick_enabled(int* state, const char* name)
+{
+    int enabled = __atomic_load_n(state, __ATOMIC_RELAXED);
+    if (enabled < 0) {
+        const char* setting = getenv(name);
+        enabled = setting && !strcmp(setting, "1");
+        __atomic_store_n(state, enabled, __ATOMIC_RELAXED);
+    }
+    return enabled;
+}
+
 void gcm_note_spu_put(u32 ea, u32 size)
 {
+    if (GCM_CONTROL_GUEST_ADDR - ea < size &&
+        gcm_put_kick_enabled(&s_spu_put_kick, "PS3RECOMP_GCM_SPU_PUT_KICK")) {
+        atomic_fetch_add_explicit(&s_spu_put_kicks, 1, memory_order_relaxed);
+        gcm_walker_wake();
+    }
     if (!size || size > 0x40000u) return;
     u32 room = 0;
     const u32 io = gcm_io_view_lookup(ea, &room);
@@ -1656,9 +1776,51 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
             gcm_ref_push_at(vm_read32(dea), io);
             rescued++;
         }
-        if (rescued) { static int m = 0; if (PS3_LOG_FIRST(m, 8))
-            fprintf(stderr, "[cellGcmSys] resync rescued %u fence(s) from"
-                    " 0x%08X..0x%08X\n", rescued, from, land); }
+        /* Replay synchronization writes while following packet boundaries. */
+        static rsx_state sync_state;
+        unsigned labels = 0;
+        for (u32 io = from; land - io >= 4; ) {
+            const u32 ea = gcm_io2ea(io);
+            if (!ea) break;
+            const u32 word = vm_read32(ea), type = word >> 29;
+            if (!word || (word & 0xFFFFFF00u) == GCM_FLIP_MARKER) {
+                io += 4;
+                continue;
+            }
+            if ((word & 0xE0000003u) == 0x20000000u || (word & 3u) == 1u) {
+                const u32 target = (word & 3u) == 1u ? word & ~3u : word & 0x1FFFFFFCu;
+                if (target == io) { io += 4; continue; }
+                if (target > io && target < land) { io = target; continue; }
+                break;
+            }
+            if (type != 0 && type != 2) break;
+            const u32 count = (word >> 18) & 0x7FFu;
+            if (!count || 4 + count * 4 > land - io) break;
+            if (((word >> 13) & 7u) == 0) {
+                for (u32 i = 0; i < count; ++i) {
+                    const u32 dea = gcm_io2ea(io + 4 + i * 4);
+                    if (!dea) break;
+                    const u32 m = (word & 0x1FFCu) + (type == 0 ? i * 4 : 0);
+                    const u32 v = vm_read32(dea);
+                    if (m == 0x64u) s_sema_offset = v;
+                    else if (m == 0x6Cu) {
+                        atomic_thread_fence(memory_order_release);
+                        vm_write32(GCM_LABEL_GUEST_BASE + (s_sema_offset & 0xFFFFu), v);
+                        ++labels;
+                    } else if (m == 0x01A4u || m == 0x1D6Cu || m == 0x1D70u || m == 0x1D74u) {
+                        rsx_process_method(&sync_state, m, v);
+                        labels += m == 0x1D70u || m == 0x1D74u;
+                    }
+                }
+            }
+            io += 4 + count * 4;
+        }
+        if (rescued || labels) {
+            static int logged;
+            if (PS3_LOG_FIRST(logged, 8))
+                fprintf(stderr, "[cellGcmSys] resync rescued %u fences and %u label writes from 0x%08X..0x%08X\n",
+                        rescued, labels, from, land);
+        }
     }
     *getoff = land;
 }
@@ -1763,6 +1925,18 @@ void* cellGcm_fifo_kick_event(void)
     return (void*)s_gcm_kick_ev;
 }
 
+static void gcm_walker_wake(void)
+{
+    if (s_gcm_kick_ev) SetEvent(s_gcm_kick_ev);
+}
+
+void cellGcm_put_on_store(void)
+{
+    if (!gcm_put_kick_enabled(&s_ppu_put_kick, "PS3RECOMP_GCM_PPU_PUT_KICK")) return;
+    atomic_fetch_add_explicit(&s_ppu_put_kicks, 1, memory_order_relaxed);
+    gcm_walker_wake();
+}
+
 /* The present thread's idle wait. It used to be a flat Sleep(4), which meant
  * the kick above was created, signalled -- and waited on by nobody, so a
  * starved guest still paid the full tick. Waiting here instead costs nothing
@@ -1815,8 +1989,129 @@ static uint64_t s_ft_sema_t0;          /* PS3_FTRACE: when the walker began wait
 volatile unsigned long g_gcm_drain_tid;
 #endif
 
+/* RSX_WALKER_PROF=<file>: an in-process sampling profile of the FIFO walker
+ * thread, for hosts where an external sampler cannot attach. Once
+ * RSX_WALKER_PROF_TRIGGER=<file> exists (immediately when unset), a sampler
+ * thread signals the walker every millisecond for RSX_WALKER_PROF_SECONDS
+ * (default 10); the handler records the interrupted pc and the frame-pointer
+ * chain. The file gets one sample per line, innermost first: addresses in
+ * the main image relative to it, for symbolizing offline; addresses in other
+ * images as @symbol. The profiled thread is the first one to drain the FIFO.
+ * Diagnostic only, off unless RSX_WALKER_PROF is set; macOS arm64. While it
+ * samples, the walker takes a SIGPROF every millisecond (SA_RESTART). */
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <signal.h>
+#include <pthread.h>
+#include <sys/ucontext.h>
+#include <mach-o/dyld.h>
+#include <dlfcn.h>
+enum { WPROF_MAX = 120000, WPROF_DEPTH = 32 };
+static uintptr_t (*s_wprof_buf)[WPROF_DEPTH];
+static unsigned char* s_wprof_len;
+static atomic_int s_wprof_n;
+static pthread_t s_wprof_target;
+static atomic_int s_wprof_state;     /* 0 unset, 1 armed, 2 done */
+static uintptr_t s_wprof_lo, s_wprof_hi;
+static void wprof_handler(int sig, siginfo_t* si, void* ctx)
+{
+    (void)sig; (void)si;
+    const int i = atomic_load_explicit(&s_wprof_n, memory_order_relaxed);
+    if (i >= WPROF_MAX || !s_wprof_buf) return;
+    const ucontext_t* uc = (const ucontext_t*)ctx;
+    uintptr_t* o = s_wprof_buf[i];
+    unsigned d = 0;
+    o[d++] = (uintptr_t)__darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss);
+    uintptr_t fp = (uintptr_t)__darwin_arm_thread_state64_get_fp(uc->uc_mcontext->__ss);
+    while (d < WPROF_DEPTH && fp >= s_wprof_lo && fp + 16 <= s_wprof_hi && !(fp & 7u)) {
+        const uintptr_t next = ((const uintptr_t*)fp)[0], ret = ((const uintptr_t*)fp)[1];
+        if (!ret) break;
+        o[d++] = ret;
+        if (next <= fp) break;
+        fp = next;
+    }
+    s_wprof_len[i] = (unsigned char)d;
+    /* Release: the writer reads this sample's frames after it sees the count. */
+    atomic_store_explicit(&s_wprof_n, i + 1, memory_order_release);
+}
+static void* wprof_thread(void* arg)
+{
+    (void)arg;
+    const char* out = getenv("RSX_WALKER_PROF");
+    const char* trig = getenv("RSX_WALKER_PROF_TRIGGER");
+    const char* secs_e = getenv("RSX_WALKER_PROF_SECONDS");
+    const int secs = secs_e && atoi(secs_e) > 0 ? atoi(secs_e) : 10;
+    struct timespec poll = {0, 100000000}, tick = {0, 1000000};
+    while (trig && *trig && access(trig, F_OK) != 0) nanosleep(&poll, NULL);
+    void* top = pthread_get_stackaddr_np(s_wprof_target);
+    const size_t size = pthread_get_stacksize_np(s_wprof_target);
+    s_wprof_hi = (uintptr_t)top; s_wprof_lo = (uintptr_t)top - size;
+    struct sigaction sa; memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = wprof_handler; sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGPROF, &sa, NULL);
+    fprintf(stderr, "[walker prof] sampling for %d s\n", secs);
+    const u64 deadline = get_timestamp_ns() + (u64)secs * 1000000000ULL;
+    do {
+        pthread_kill(s_wprof_target, SIGPROF);
+        nanosleep(&tick, NULL);
+    } while (atomic_load(&s_wprof_n) < WPROF_MAX &&
+             get_timestamp_ns() < deadline);
+    nanosleep(&poll, NULL);
+    const int n = atomic_load_explicit(&s_wprof_n, memory_order_acquire);
+    FILE* f = fopen(out, "w");
+    if (f) {
+        const intptr_t slide = _dyld_get_image_vmaddr_slide(0);
+        fprintf(f, "# walker samples %d slide 0x%llx image %s\n", n, (unsigned long long)slide,
+                _dyld_get_image_name(0));
+        /* Addresses outside the main image (system frameworks) are named
+         * here with dladdr, since only this process knows where they are. */
+        const struct mach_header* mh = _dyld_get_image_header(0);
+        Dl_info self_info; uintptr_t self_lo = 0;
+        if (dladdr(mh, &self_info)) self_lo = (uintptr_t)self_info.dli_fbase;
+        for (int i = 0; i < n; i++) {
+            for (unsigned d = 0; d < s_wprof_len[i]; d++) {
+                const uintptr_t pc = s_wprof_buf[i][d];
+                Dl_info info;
+                if (dladdr((const void*)pc, &info) && (uintptr_t)info.dli_fbase != self_lo && info.dli_sname)
+                    fprintf(f, "%s@%s", d ? " " : "", info.dli_sname);
+                else
+                    fprintf(f, "%s%llx", d ? " " : "", (unsigned long long)(pc - (uintptr_t)slide));
+            }
+            fputc('\n', f);
+        }
+        fclose(f);
+    }
+    fprintf(stderr, "[walker prof] %d samples -> %s\n", n, out ? out : "(none)");
+    atomic_store(&s_wprof_state, 2);
+    return NULL;
+}
+static void wprof_note_walker(void)
+{
+    if (atomic_load_explicit(&s_wprof_state, memory_order_relaxed) != 0) return;
+    /* One caller arms it; that thread is the one sampled. */
+    int unset = 0;
+    if (!atomic_compare_exchange_strong(&s_wprof_state, &unset, 1)) return;
+    const char* out = getenv("RSX_WALKER_PROF");
+    if (!out || !*out) { atomic_store(&s_wprof_state, 2); return; }
+    s_wprof_buf = calloc(WPROF_MAX, sizeof *s_wprof_buf);
+    s_wprof_len = calloc(WPROF_MAX, 1);
+    if (!s_wprof_buf || !s_wprof_len) { atomic_store(&s_wprof_state, 2); return; }
+    s_wprof_target = pthread_self();
+    pthread_t t;
+    if (pthread_create(&t, NULL, wprof_thread, NULL) != 0) {
+        fprintf(stderr, "[walker prof] sampler thread not started\n");
+        atomic_store(&s_wprof_state, 2);
+        return;
+    }
+    pthread_detach(t);
+}
+#else
+static void wprof_note_walker(void) {}
+#endif
+
 void cellGcm_rsx_process_fifo(void)
 {
+    wprof_note_walker();
 #ifdef _WIN32
     g_gcm_drain_tid = GetCurrentThreadId();
 #endif
@@ -1828,6 +2123,19 @@ void cellGcm_rsx_process_fifo(void)
         const uint64_t t1 = ps3_ft_now();
         if (t1 - ft_t0 >= ps3_ft_min_ns())
             ps3_ft_span(PS3_FT_DRAIN, 0, s_ft_sema_t0 ? 1u : 0u, 0, ft_t0, t1);
+    }
+    if (__atomic_load_n(&s_flip_pacing, __ATOMIC_RELAXED) != 0) gcm_flip_adaptive_poll();
+}
+
+/* Methods with guest memory or synchronization effects beyond legacy draw state. */
+static int gcm_legacy_method_has_effect(u32 method)
+{
+    switch (method) {
+    case 0x0050u: case 0x0104u: case 0x0180u: case 0x01A4u:
+    case 0x1D6Cu: case 0x1D70u: case 0x1D74u:
+        return 1;
+    default:
+        return 0;
     }
 }
 
@@ -1873,6 +2181,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
      * by s_gcm_ctx_out_ea, which stays 0 on that path. */
     if (!s_gcm_context_ea && !s_gcm_syscall_mode) return;
     if (!s_inited) { rsx_state_init(&s_state); s_inited = 1; }
+    static int trace = -1;
+    if (trace < 0) trace = getenv("RSX_TRACE") != NULL;
+    const int legacy_live = trace || !rsx_draw_engine_enabled() || rsx_get_backend() != NULL;
 
     /* Walk the FIFO exactly like the RSX: chase the guest-written `put` (an IO
      * offset in the control register), decoding method headers and following
@@ -2033,6 +2344,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
                   nop = hdr = jmp = cal = ret = 0; t0 = now;
               } } }
         u32 type = w >> 29;
+        if (park_active && (s_fifo_getoff != park_off ||
+                         (w & 0xE0000003u) != 0x20000000u || (w & 0x1FFFFFFCu) != park_off))
+            park_active = 0;
 
         if ((w & 0xFFFF0000u) == 0xFEAD0000u) {
             /* lv1 driver flip: statically-linked libgcm cellGcmSetFlip writes
@@ -2056,6 +2370,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
                           flips, 10); }
             if (PS3_FT_ON()) { const uint64_t t = ps3_ft_now();
                                ps3_ft_span(PS3_FT_FLIP_FIFO, 0, w & 7u, 0, t, t); }
+            const u32 reset = 0xFFFFFF00u;
+            rsx_process_method(&s_state, NV4097_SET_ZSTENCIL_CLEAR_VALUE, reset);
+            if (rsx_live_draw_enabled()) rsx_live_draw_method(NV4097_SET_ZSTENCIL_CLEAR_VALUE, reset);
+            if (rsx_draw_engine_enabled()) rsx_draw_engine_method(NV4097_SET_ZSTENCIL_CLEAR_VALUE, reset);
             if ((w & 0xFFFFFF00u) == GCM_FLIP_MARKER) {
                 /* Queued by _cellGcmSetFlipCommand, which already did the
                  * guest-visible half of the request. */
@@ -2126,13 +2444,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
                    * takes between the two stores. */
                   if (put != s_fifo_getoff) {
                       extern unsigned long long ps3_ms_now(void);
-                      static u32 park_off, park_put;
-                      static unsigned long long park_since;
                       const unsigned long long now = ps3_ms_now();
-                      if (park_off != s_fifo_getoff || park_put != put) {
+                      if (!park_active || park_off != s_fifo_getoff || park_put != put) {
+                          park_active = 1;
                           park_off = s_fifo_getoff; park_put = put; park_since = now;
-                      } else if (now - park_since >= GCM_PARK_GRACE_MS && !getenv("GCM_STRICT_PARK")) {
-                          park_off = 0;
+                      } else if (now - park_since >= GCM_PARK_GRACE_MS && !getenv("GCM_STRICT_PARK") &&
+                                 vm_read32(ea) == w) {
+                          park_active = 0;
                           gcm_fifo_dump_around(s_fifo_getoff);
                           gcm_fifo_resync_why("jump-park", &s_fifo_getoff, put);
                       }
@@ -2415,7 +2733,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 } else if (mfull == 0xE920u || mfull == 0xE924u) {
                     cellGcmSetFlipCommand(vm_read32(dea) & 7u);
                 } else if (subch == 0 || (subch == 1 && !s1_2d)) {
-                    rsx_process_method(&s_state, m, vm_read32(dea));
+                    if (m == 0x1D70u || m == 0x1D74u) {
+                        if (!gcm_get_eq_put())
+                            vm_write32(GCM_CONTROL_GUEST_ADDR + 4, s_fifo_getoff + 4 + count * 4);
+                        atomic_thread_fence(memory_order_release);
+                    }
+                    if (legacy_live || gcm_legacy_method_has_effect(m))
+                        rsx_process_method(&s_state, m, vm_read32(dea));
                     /* NV406E_SET_REFERENCE: queue the fence value for PACED
                      * publication (gcm_ref_publish below) instead of letting a
                      * later fence in the same batch overwrite it. */
@@ -2882,7 +3206,6 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
     s_flip_status = CELL_GCM_FLIP_STATUS_WAITING;
     s_flip_req_seq++;
     FLIP_UNLOCK();
-    s_last_flip_time = get_timestamp_ns();
     if (PS3_FT_ON()) { const uint64_t t = ps3_ft_now();
                        ps3_ft_span(PS3_FT_FLIP_REQ, 0, bufferId, (uint32_t)in_fifo, t, t); }
 
@@ -2988,7 +3311,7 @@ s32 cellGcmSetPrepareFlip(void* ctx, u32 bufferId)
     gcm_set_current_display_buffer(bufferId);
     s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
     s_flip_request_count++;
-    s_last_flip_time = get_timestamp_ns();
+    __atomic_store_n(&s_last_flip_time, ps3_system_time_us(), __ATOMIC_RELAXED);
 
     /* Invoke the guest flip handler via OPD resolution -- s_flip_handler holds
      * the raw guest OPD (e.g. 0x530D70); calling it as a host function pointer
@@ -2997,7 +3320,7 @@ s32 cellGcmSetPrepareFlip(void* ctx, u32 bufferId)
     if (s_flip_handler_opd && g_ps3_guest_caller && !gcm_flipcb_on_tick_only())
         g_ps3_guest_caller(s_flip_handler_opd, 0, 0, 0, 0, 0, 0, 0, 0);
 
-    return CELL_OK;
+    return (s32)bufferId;
 }
 
 /* NID: 0x1BFAB6EE */
@@ -3054,10 +3377,10 @@ void cellGcmSetUserHandler(CellGcmUserHandler handler)
     gcm_update_handler_mask();
 }
 
-/* NID: 0x21AC3697 */
+/* NID: 0x63387071 */
 u64 cellGcmGetLastFlipTime(void)
 {
-    return s_last_flip_time;
+    return __atomic_load_n(&s_last_flip_time, __ATOMIC_RELAXED);
 }
 
 /* ---------------------------------------------------------------------------
@@ -3864,7 +4187,9 @@ void cellGcmTerminate(void)
     memset(s_ea_address_table, 0xFF, sizeof(s_ea_address_table));
     s_offset_tables_published = 0;
     s_current_display_buffer_id = 0;
-    s_last_flip_time = 0;
+    __atomic_store_n(&s_last_flip_time, 0, __ATOMIC_RELAXED);
+    s_flip_done_any = 0;
+    park_active = 0;
 }
 
 /* Return remaining IO map space (256MB total IO space minus already mapped) */
