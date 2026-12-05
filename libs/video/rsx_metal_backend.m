@@ -1355,18 +1355,6 @@ static int guest_programs_for(const rsx_state* st, MtlDraw* d)
     vpx[4] = vpx[5] = vpx[7] = 0.0f;
     if (st->viewport_scale[2] != 0.0f) { vpx[2] = st->viewport_scale[2]; vpx[6] = st->viewport_offset[2]; }
     else                                { vpx[2] = 1.0f;                  vpx[6] = 0.0f; }
-    {
-        /* vp_pointsize. This path keeps no SET_POINT_SIZE (rsx_commands.c does
-         * not track it), so a point is one pixel unless the vertex program
-         * writes o[6].x and the output mask says so. The engine path fills
-         * the guest's size. */
-        float* psz = (float*)(vp + (RSX_MAX_VERTEX_CONSTANTS + 2) * 16);
-        psz[0] = 1.0f;
-        psz[1] = (st->vertex_attrib_output_mask & RSX_VP_OUTPUT_MASK_POINT_SIZE) ? 1.0f : 0.0f;
-        psz[2] = RSX_VP_POINT_SIZE_MAX;
-        psz[3] = 0.0f;
-    }
-
     u8* fp = s_cb + fp_off;
     memset(fp, 0, fp_len);
     if (s_fp_consts.count)
@@ -3455,66 +3443,6 @@ static u32 eng_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
  * a new one (rsx_draw_backend.depth_snapshot_into). The resolve is recorded
  * like any snapshot; Metal's hazard tracking orders its pass after the
  * passes already recorded that sample `dst`. */
-static u32 eng_depth_snapshot_into(void* user, u32 depth, u32 dst)
-{
-    (void)user;
-    id<MTLTexture> d = eng_obj(dst);
-    if (!eng_obj(depth) || !d || !s_eng_depth_pso || [d pixelFormat] != MTLPixelFormatR32Float)
-        return 0;
-    if (s_eng_rec_count >= ENG_MAX_RECORDS) { s_eng_dropped++; return 0; }
-    EngRecord* r = &s_eng_rec[s_eng_rec_count++];
-    memset(r, 0, sizeof *r);
-    r->kind = ENG_REC_DEPTH_RESOLVE;
-    r->depth = depth;
-    r->resolve_dst = dst;
-    return dst;
-}
-
-static u32 eng_depth_as_color(void* user, u32 depth, u32 w, u32 h, u32 rsx_fmt)
-{
-    (void)user;
-    id<MTLTexture> src = eng_obj(depth);
-    const int k = rsx_fmt == RSX_TEX_FMT_A8R8G8B8 ? 0 : rsx_fmt == RSX_TEX_FMT_DEPTH16 ? 1 : -1;
-    if (k < 0 || !src || !w || !h || w > [src width] || h > [src height] || s_eng_depth_color_failed)
-        return 0;
-    if (!eng_record_room()) return 0;
-    static const MTLPixelFormat formats[2] = { MTLPixelFormatRGBA8Unorm, MTLPixelFormatR16Unorm };
-    if (!s_eng_depth_color_pso[k]) {
-        NSError* err = nil;
-        id<MTLLibrary> lib = [s_dev newLibraryWithSource:
-                                 [NSString stringWithUTF8String:kEngDepthColorMSL]
-                                                 options:nil error:&err];
-        MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
-        pd.vertexFunction   = [lib newFunctionWithName:@"eng_depth_color_vs"];
-        pd.fragmentFunction = [lib newFunctionWithName:k ? @"eng_depth_d16_fs" : @"eng_depth_argb_fs"];
-        pd.colorAttachments[0].pixelFormat = formats[k];
-        if (lib) s_eng_depth_color_pso[k] = [s_dev newRenderPipelineStateWithDescriptor:pd error:&err];
-        if (!s_eng_depth_color_pso[k]) {
-            fprintf(stderr, "[rsx engine/metal] depth-as-colour pipeline failed: %s\n",
-                    [[err localizedDescription] UTF8String]);
-            s_eng_depth_color_failed = 1;
-            return 0;
-        }
-    }
-    MTLTextureDescriptor* td =
-        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:formats[k]
-                                                           width:w height:h
-                                                       mipmapped:NO];
-    /* PixelFormatView: the unit samples it through surface_view's swizzle. */
-    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead |
-               MTLTextureUsagePixelFormatView;
-    td.storageMode = MTLStorageModePrivate;
-    const u32 dst = eng_obj_add([s_dev newTextureWithDescriptor:td]);
-    if (!dst) return 0;
-
-    EngRecord* r = &s_eng_rec[s_eng_rec_count++];
-    memset(r, 0, sizeof *r);
-    r->kind = ENG_REC_DEPTH_COLOR;
-    r->depth = depth;
-    r->resolve_dst = dst;
-    return dst;
-}
-
 /* ---- pipelines ----------------------------------------------------------- */
 
 static id<MTLFunction> eng_function(const char* hlsl, int stage,
@@ -3686,7 +3614,7 @@ static u32 eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_h
     s_eng_pipe[slot].winding = (rs->front_face == 0x0901u)
                                    ? MTLWindingCounterClockwise
                                    : MTLWindingClockwise;
-    s_eng_pipe[slot].clip = rs->depth_clamp ? MTLDepthClipModeClamp : MTLDepthClipModeClip;
+    s_eng_pipe[slot].clip = MTLDepthClipModeClip;
     return slot + 1;
 }
 
@@ -3731,8 +3659,7 @@ static int eng_sampler_slot(const rsx_be_sampler_desc* d)
                   | ((u64)d->wrap_s << 4) | ((u64)d->wrap_t << 8)
                   | ((u64)d->wrap_r << 12)
                   | ((u64)(u32)(d->min_lod * 256.0f) << 16)
-                  | ((u64)(u32)(d->max_lod * 256.0f) << 32)
-                  | ((u64)(d->border & 3u) << 56);
+                  | ((u64)(u32)(d->max_lod * 256.0f) << 32);
     for (u32 i = 0; i < s_eng_samp_count; i++)
         if (s_eng_samp[i].key == key) return (int)i;
     if (s_eng_samp_count >= ENG_MAX_SAMPLERS) return -1;
@@ -3749,18 +3676,7 @@ static int eng_sampler_slot(const rsx_be_sampler_desc* d)
     sd.sAddressMode = gcm_wrap_to_metal(d->wrap_s);
     sd.tAddressMode = gcm_wrap_to_metal(d->wrap_t);
     sd.rAddressMode = gcm_wrap_to_metal(d->wrap_r);
-    /* SET_TEXTURE_BORDER_COLOR as far as Metal can say it (see
-     * rsx_be_sampler_desc.border): a depth map's 1.0 border is opaque white,
-     * and a colour Metal has no constant for clamps to the edge texel, which
-     * is nearer to it than black. */
-    if (d->border == 3) {
-        if (sd.sAddressMode == MTLSamplerAddressModeClampToBorderColor) sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
-        if (sd.tAddressMode == MTLSamplerAddressModeClampToBorderColor) sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
-        if (sd.rAddressMode == MTLSamplerAddressModeClampToBorderColor) sd.rAddressMode = MTLSamplerAddressModeClampToEdge;
-    }
-    sd.borderColor  = d->border == 2 ? MTLSamplerBorderColorOpaqueWhite
-                    : d->border == 1 ? MTLSamplerBorderColorOpaqueBlack
-                                     : MTLSamplerBorderColorTransparentBlack;
+    sd.borderColor = MTLSamplerBorderColorTransparentBlack;
     if (d->min_linear && d->mip_present && eng_aniso() > 1)
         sd.maxAnisotropy = (NSUInteger)eng_aniso();
     id<MTLSamplerState> s = [s_dev newSamplerStateWithDescriptor:sd];
@@ -3842,13 +3758,6 @@ static void eng_set_stencil_ref(void* user, u32 ref)
  * depth has exponent e: 2^-24 over [0.5, 1), where nearly all of a
  * perspective scene's depth sits, so Z24 units carry over as they are and a
  * Z16 unit is 256 of them. */
-static void eng_set_depth_bias(void* user, float slope, float units, u32 depth_bits)
-{
-    (void)user;
-    s_eng_pending.depth_slope = slope;
-    s_eng_pending.depth_bias  = depth_bits == 16u ? units * 256.0f : units;
-}
-
 static void eng_draw(void* user, rsx_topology topology, const void* vertices,
                      u32 vertex_count, u32 stride, const u32* indices,
                      u32 index_count)
@@ -3920,23 +3829,11 @@ static void eng_clear_rect_into(EngRecord* r, u32 x, u32 y, u32 w, u32 h)
     r->sc[2] = w; r->sc[3] = h;
 }
 
-static void eng_clear_color_rect(void* user, u32 surface, const float rgba[4],
-                                 u32 x, u32 y, u32 w, u32 h)
+static void eng_clear_color_rect(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h, const float rgba[4])
 {
     if (!w || !h) return;
     const u32 before = s_eng_rec_count;
     eng_clear_color(user, surface, rgba);
-    if (s_eng_rec_count != before)
-        eng_clear_rect_into(&s_eng_rec[s_eng_rec_count - 1], x, y, w, h);
-}
-
-static void eng_clear_depth_stencil_rect(void* user, u32 depth, u32 flags,
-                                         float depth_value, u8 stencil,
-                                         u32 x, u32 y, u32 w, u32 h)
-{
-    if (!w || !h) return;
-    const u32 before = s_eng_rec_count;
-    eng_clear_depth_stencil(user, depth, flags, depth_value, stencil);
     if (s_eng_rec_count != before)
         eng_clear_rect_into(&s_eng_rec[s_eng_rec_count - 1], x, y, w, h);
 }
@@ -5151,10 +5048,8 @@ static const rsx_draw_backend s_engine_backend = {
     .depth_target_create  = eng_depth_target_create,
     .depth_target_release = eng_obj_release,
     .depth_snapshot       = eng_depth_snapshot,
-    .depth_snapshot_into  = eng_depth_snapshot_into,
     .depth_readback       = eng_depth_readback,
     .color_snapshot       = eng_color_snapshot,
-    .depth_as_color       = eng_depth_as_color,
     .pipeline_create      = eng_pipeline_create,
     .pipeline_release     = eng_pipeline_release,
     .bind_targets         = eng_bind_targets,
@@ -5166,12 +5061,10 @@ static const rsx_draw_backend s_engine_backend = {
     .set_viewport         = eng_set_viewport,
     .set_scissor          = eng_set_scissor,
     .set_stencil_ref      = eng_set_stencil_ref,
-    .set_depth_bias       = eng_set_depth_bias,
     .draw                 = eng_draw,
     .clear_color          = eng_clear_color,
     .clear_depth_stencil  = eng_clear_depth_stencil,
     .clear_color_rect     = eng_clear_color_rect,
-    .clear_depth_stencil_rect = eng_clear_depth_stencil_rect,
     .present              = eng_present,
     .readback             = eng_readback,
 };
