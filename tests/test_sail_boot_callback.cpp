@@ -1,4 +1,5 @@
 /* Exercise generated NID registration and the real PPU HLE bridge. */
+#include "ppu_wake_fixture.h"
 #include "ppu_context.h"
 #include "ps3emu/guest_call.h"
 #include <cstdio>

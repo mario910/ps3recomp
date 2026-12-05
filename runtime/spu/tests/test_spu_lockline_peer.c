@@ -54,6 +54,10 @@
  * Exit code: 0 if all passed, 1 if any failed. Final line prints a summary.
  */
 
+#include "../../../tests/ppu_wake_fixture.h"
+#ifdef _WIN32
+volatile long g_ppu_wake_count_dma;
+#endif
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>

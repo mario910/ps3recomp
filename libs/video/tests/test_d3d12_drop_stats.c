@@ -1,12 +1,10 @@
-/* The legacy D3D12 path's draw-drop and flip counters, with no device: draws
- * reach the backend before its pipeline is up, with a bad vertex count and
- * without vertex-program resources, and each is counted by reason.
- * D3D12_DROP_STATS_EVERY=<n> prints the line on the nth flip; unset, nothing
- * is printed. No window, GPU, guest memory or game data.
- * python3 tools/test_d3d12_drop_stats.py */
+/* The retained D3D12 backend's draw guards and vertex budget.
+ * A synthetic full buffer makes both upload paths truncate a draw without a
+ * device, a window, or guest data. */
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include "../cellGcmSys.h"
 #include "../rsx_d3d12_backend.c"
 
 /* The fixture has no guest: none of these may be reached on its paths. */
@@ -33,29 +31,24 @@ static int failures, checks;
 
 int main(void)
 {
-    /* Before the pipeline exists: both entry points drop as not_ready. */
     d3d12_draw_arrays(NULL, RSX_PRIMITIVE_TRIANGLES, 0, 3);
     d3d12_draw_indexed(NULL, RSX_PRIMITIVE_TRIANGLES, 0, 3);
-    CHECK(s_d3d12_stats.calls == 2, "both draw entry points are counted");
-    CHECK(s_d3d12_stats.drop[D3D12_DROP_NOT_READY] == 2, "draws before the pipeline drop as not_ready");
+    CHECK(s_req_draws == 0, "draw entry points reject calls before the pipeline is ready");
 
-    /* A pipeline but an empty or oversized draw: bad_count. */
-    static u8 mapped[64];
-    s_d3d.pipeline_ready = 1; s_d3d.vb_mapped = mapped;
-    d3d12_draw_arrays(NULL, RSX_PRIMITIVE_TRIANGLES, 0, 0);
-    d3d12_draw_indexed(NULL, RSX_PRIMITIVE_TRIANGLES, 0, MAX_VERTICES + 1);
-    CHECK(s_d3d12_stats.drop[D3D12_DROP_BAD_COUNT] == 2, "empty and oversized draws drop as bad_count");
-
-    /* An indexed draw without vertex-program resources: no_vp_resources. */
-    d3d12_draw_indexed(NULL, RSX_PRIMITIVE_TRIANGLES, 0, 3);
-    CHECK(s_d3d12_stats.drop[D3D12_DROP_NO_VP_RESOURCES] == 1, "indexed draw without VP resources is counted");
-    CHECK(s_d3d12_stats.calls == 5, "every call is counted once");
-    s_d3d.pipeline_ready = 0; s_d3d.vb_mapped = NULL;
-
-    /* The report: the driver checks stdout for the line (or its absence). */
-    s_d3d12_stats.flips = 1;
-    d3d12_print_stats();
-    fflush(stdout);
+    /* A full vertex buffer clips the draw to zero without accessing guest
+     * attributes or advancing the buffer. */
+    static u8 mapped[3 * VP_VERT_STRIDE];
+    static u8 guest;
+    static rsx_state state;
+    vm_base = &guest;
+    state.vertex_attribs[0].enabled = 1;
+    s_vertex_capacity = 3;
+    s_d3d.vp_vb_mapped = mapped;
+    s_d3d.vp_vb_offset = sizeof mapped;
+    CHECK(upload_tris_vp(&state, 0, 3) == 0, "an array draw truncates at capacity");
+    CHECK(upload_tris_vp_indexed(&state, 0, 3) == 0, "an indexed draw truncates at capacity");
+    CHECK(s_req_verts == 6 && s_req_draws == 2 && s_drop_draws == 2, "both draws count toward the buffer budget");
+    CHECK(s_d3d.vp_vb_offset == sizeof mapped, "truncated draws leave the buffer unchanged");
     fprintf(stderr, "%s (%d/%d)\n", failures ? "FAILED" : "PASS", checks - failures, checks);
     return failures ? 1 : 0;
 }

@@ -150,3 +150,12 @@ int main(void)
                                           : "off: sys_ppu_thread_create never waits");
     return 0;
 }
+
+
+#ifndef _WIN32
+LONG SetThreadDescription(HANDLE thread, PCWSTR description)
+{
+    (void)thread; (void)description;
+    return 0;
+}
+#endif

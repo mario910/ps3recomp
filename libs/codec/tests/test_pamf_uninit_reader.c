@@ -19,6 +19,7 @@
  *   cc -std=gnu17 -I include -o test_pamf_uninit_reader libs/codec/tests/test_pamf_uninit_reader.c
  * Driven by tools/test_pamf_uninit_reader.py.
  */
+#include "../../../tests/ppu_wake_fixture.h"
 #include "../cellPamf.c"
 #include <stdlib.h>
 

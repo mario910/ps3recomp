@@ -13,7 +13,7 @@ if os.name=='nt':
 with tempfile.TemporaryDirectory(prefix='spurs-jobchain-priority-') as tmp:
     out=Path(tmp)/'test'
     units=['spu_channels','spu_drain','spu_lockstep','spu_coherency','spu_workload',
-           'spurs_policy','spurs_job','spu_tsp_weak','spu_vm_pagemap',
+           'spurs_policy','spurs_job', 'spurs_job_pool', 'spurs_job_ls', 'spurs_chain_worker', 'spurs_command_wait', 'spurs_completion_queue','spu_tsp_weak','spu_vm_pagemap',
            'spurs_policy_blob_weak','spu_interp']
     subprocess.run([os.environ.get('CC','cc'),'-std=gnu17','-D_GNU_SOURCE','-O1','-UNDEBUG',
         '-ffunction-sections','-fdata-sections',
@@ -21,6 +21,6 @@ with tempfile.TemporaryDirectory(prefix='spurs-jobchain-priority-') as tmp:
         '-I'+str(root/'include'),'-I'+str(root/'runtime/spu'),'-I'+str(root/'runtime/platform'),
         str(root/'tests/test_spurs_jobchain_priority.c'),
         *[str(root/'runtime/spu'/f'{u}.c') for u in units],
-        str(root/'runtime/platform/win32_compat.c'),'-pthread','-lm','-o',str(out)],check=True)
+        str(root/'runtime/platform/win32_compat.c'), str(root / 'libs/system/host_controls.c'),'-pthread','-lm','-o',str(out)],check=True)
     env=dict(os.environ); env.pop('SPURS_JC_PARALLEL',None)
     subprocess.run([str(out)],check=True,timeout=60,env=env)

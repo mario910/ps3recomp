@@ -16,6 +16,9 @@
 #include <initializer_list>
 
 extern "C" {
+int32_t cellSpursEventFlagTryWait(void*, uint16_t*, uint32_t) { abort(); }
+int spurs_event_flag_busy_probe(uint32_t, uint16_t) { abort(); }
+
 uint8_t* vm_base;
 uint32_t ppu_vm_size = 0x10000;
 void ps3_hle_register_ctx(uint32_t, const char*, void (*)(ppu_context*));

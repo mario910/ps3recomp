@@ -90,3 +90,12 @@ int main(void)
     puts("PASS: the main thread is told a real stack; a created thread is told its own");
     return 0;
 }
+
+
+#ifndef _WIN32
+LONG SetThreadDescription(HANDLE thread, PCWSTR description)
+{
+    (void)thread; (void)description;
+    return 0;
+}
+#endif

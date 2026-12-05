@@ -11,6 +11,7 @@
  *   cc -std=gnu17 -I include -o test_voice_port_control libs/audio/tests/test_voice_port_control.c
  * Driven by tools/test_voice_port_control.py.
  */
+#include "../../../tests/ppu_wake_fixture.h"
 #include "../cellVoice.h"
 s32 cellVoiceResetPort(CellVoicePortId) __attribute__((weak));
 s32 cellVoiceUpdatePort(CellVoicePortId, const CellVoicePortParam*) __attribute__((weak));

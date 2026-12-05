@@ -8,6 +8,7 @@
  *   -o /tmp/test_np_manager_offline && /tmp/test_np_manager_offline
  * (tools/test_np_manager_offline.py builds and runs it.)
  */
+#include "../../../tests/ppu_wake_fixture.h"
 #include "../sceNp.c"
 #include <assert.h>
 #include <stdlib.h>

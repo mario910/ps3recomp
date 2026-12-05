@@ -7,6 +7,10 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 volatile uint32_t g_ppu_wake_ea[2] = {UINT32_MAX, UINT32_MAX};
 
 void ps3_wake_address_hle(uint32_t addr)
@@ -14,5 +18,9 @@ void ps3_wake_address_hle(uint32_t addr)
     (void)addr;
     abort();
 }
+
+#ifdef __cplusplus
+}
+#endif
 #endif
 #endif

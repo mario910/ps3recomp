@@ -9,6 +9,9 @@
 #include "ps3emu/thread_name.h"
 #include "sys_ppu_thread.h"   /* ppu_thread_note_block */
 #include <time.h>
+#if defined(__APPLE__)
+#include <mach/mach_time.h>
+#endif
 #include "sys_event.h"
 #include "../memory/vm.h"
 #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */

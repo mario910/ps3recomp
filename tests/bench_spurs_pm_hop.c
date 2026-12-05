@@ -203,3 +203,11 @@ int main(int argc, char** argv)
     fprintf(stderr, "FAIL: cellSpursFinalize stayed busy\n");
     return 1;
 }
+
+
+/* Guest queue sends are outside this isolated scheduler fixture. */
+int sys_event_queue_push_by_id(uint32_t id, uint64_t source, uint64_t a, uint64_t b, uint64_t c)
+{
+    (void)id; (void)source; (void)a; (void)b; (void)c;
+    abort();
+}

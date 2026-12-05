@@ -8,6 +8,9 @@
 #include <cstdint>
 
 extern "C" {
+int32_t cellSpursEventFlagTryWait(void*, uint16_t*, uint32_t) { abort(); }
+int spurs_event_flag_busy_probe(uint32_t, uint16_t) { abort(); }
+
 uint8_t* vm_base;
 uint32_t ppu_vm_size=0x10000;
 uint32_t g_ww_lo=0,g_ww_hi=0;

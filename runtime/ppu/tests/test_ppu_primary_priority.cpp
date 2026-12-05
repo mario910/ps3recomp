@@ -69,3 +69,16 @@ int main(int argc,char** argv) {
     munmap(vm_base,0xE0000000ull);
     return failures?1:0;
 }
+
+
+extern "C" {
+uint64_t g_spurs_command_wait_lines;
+void spurs_command_written(uint32_t ea) { (void)ea; }
+#ifndef _WIN32
+LONG SetThreadDescription(HANDLE thread, PCWSTR description)
+{
+    (void)thread; (void)description;
+    return 0;
+}
+#endif
+}

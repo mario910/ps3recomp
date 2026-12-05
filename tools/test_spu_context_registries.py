@@ -12,7 +12,7 @@ if os.name == 'nt':
 root = Path(__file__).resolve().parents[1]
 spu = root / 'runtime/spu'
 common = ['spu_drain.c', 'spu_lockstep.c', 'spu_coherency.c', 'spu_workload.c',
-          'spurs_policy.c', 'spurs_job.c', 'spurs_job_ls.c', 'spu_tsp_weak.c', 'spu_vm_pagemap.c',
+          'spurs_policy.c', 'spurs_job.c', 'spurs_job_pool.c', 'spurs_job_ls.c', 'spu_tsp_weak.c', 'spu_vm_pagemap.c',
           'spurs_policy_blob_weak.c', 'spu_interp.c']
 failed = []
 with tempfile.TemporaryDirectory(prefix='spu-context-registry-') as tmp:

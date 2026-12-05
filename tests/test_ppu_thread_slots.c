@@ -134,3 +134,12 @@ int main(void)
     puts("PASS: non-joinable PPU threads free their slot when they end; joinable ones keep it until joined");
     return 0;
 }
+
+
+#ifndef _WIN32
+LONG SetThreadDescription(HANDLE thread, PCWSTR description)
+{
+    (void)thread; (void)description;
+    return 0;
+}
+#endif

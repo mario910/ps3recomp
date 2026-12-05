@@ -28,7 +28,7 @@ def main():
         print('SKIP: CMake, Ninja and C/C++ compilers required');return 0
     msvc=Path(a.cxx).name.lower() in ('clang-cl','clang-cl.exe','cl','cl.exe')
     with tempfile.TemporaryDirectory(prefix='spu-isa-consumer-') as directory:
-        out=Path(directory);source=ROOT/'runtime/spu/tests/test_spu_isa_consumer.c'
+        out=Path(directory).resolve();source=ROOT/'runtime/spu/tests/test_spu_isa_consumer.c'
         (out/'consumer.c').write_text('#include "'+source.as_posix()+'"\n')
         (out/'consumer.cpp').write_text('#include "'+source.as_posix()+'"\n')
         (out/'CMakeLists.txt').write_text(f'''cmake_minimum_required(VERSION 3.20)
@@ -57,7 +57,7 @@ endif()
             cache=(build/'CMakeCache.txt').read_text()
             enabled=bool(re.search(r'^PS3RECOMP_HAS_MSSE41:(?:INTERNAL|BOOL)=(?:1|ON|TRUE)$',cache,re.M))
             commands=json.loads((build/'compile_commands.json').read_text())
-            consumers=[row for row in commands if Path(row['file']).parent==out]
+            consumers=[row for row in commands if Path(row['file']).resolve().parent==out]
             assert len(consumers)==2
             for row in consumers:
                 # Build only the real generated object rules. The semantic

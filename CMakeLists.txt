@@ -823,9 +823,7 @@ if(UNIX)
         endif()
         set_target_properties(test_shader_spirv PROPERTIES LINKER_LANGUAGE CXX)
 
-        # Direct and read-back engine presents leave the same frame
-        # (PS3RECOMP_VK_DIRECT_PRESENT). Needs a Vulkan device (lavapipe in
-        # CI); skips without one.
+        # Compare engine presentation modes on a Vulkan device (lavapipe in CI).
         if(SDL2_FOUND)
             add_executable(test_vulkan_direct_present
                 libs/video/tests/test_vulkan_direct_present.c
@@ -835,6 +833,8 @@ if(UNIX)
                 libs/video/rsx_vertex_compact.c
                 libs/video/rsx_vertex_fetch.c
                 libs/video/rsx_texture_layout.c
+                libs/video/rsx_texture_pack.c
+                libs/system/host_controls.c
                 libs/video/rsx_vp_decompiler.c
                 libs/video/rsx_fp_decompiler.c
                 libs/video/rsx_tiling.c
