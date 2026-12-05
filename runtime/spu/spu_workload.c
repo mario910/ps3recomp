@@ -139,7 +139,12 @@ static int job_fp_guard(const uint8_t* image, uint32_t size)
         const char* e = getenv("SPU_JOB_FP_GUARD");
         s_fp_guard_mode = !(e && e[0] == '0');
     }
-    if (!s_fp_guard_mode) return -1;
+    if (!s_fp_guard_mode || !vm_base) return -1;
+    /* Host buffers can share pages with writable program state. */
+    const uintptr_t start = (uintptr_t)image;
+    const uintptr_t base = (uintptr_t)vm_base;
+    const uint64_t limit = UINT64_C(1) << 32;
+    if (start < base || (uint64_t)(start - base) > limit - size) return -1;
     if (!s_fp_page_mask) {
         /* The protection unit is the host page (16 KB on some arm64 kernels),
          * so the range a fault is matched against must be the same. */
@@ -427,6 +432,39 @@ size_t spu_elf_image_size(const uint8_t* image, size_t max_avail)
 
 /* ---- dispatch ---------------------------------------------------------- */
 
+/* A missed program cannot wake any guest code waiting for it. */
+static void spu_workload_report_miss(const char* path, uint64_t fp, uint32_t size,
+                                     uint32_t owner_ea)
+{
+    static uint64_t seen[64];
+    static unsigned seen_count;
+    static SRWLOCK lock = SRWLOCK_INIT;
+    int first = 1;
+    AcquireSRWLockExclusive(&lock);
+    for (unsigned i = 0; i < seen_count; i++) {
+        if (seen[i] == fp) {
+            first = 0;
+            break;
+        }
+    }
+    if (first) {
+        if (seen_count < sizeof(seen) / sizeof(seen[0])) seen[seen_count++] = fp;
+        else first = 0;
+    }
+    ReleaseSRWLockExclusive(&lock);
+
+    const char* fatal = getenv("SPU_MISS_FATAL");
+    const int abort_on_miss = fatal && fatal[0] == '1';
+    if (!first && !abort_on_miss) return;
+    fprintf(stderr,
+        "[spu_workload] ERROR: %s dispatch of an SPU program with no lifted image "
+        "(fp=0x%016llX size=%u owner=0x%08X): the program is DROPPED. "
+        "Lift and register this image. SPU_MISS_FATAL=1 aborts.\n",
+        path, (unsigned long long)fp, size, owner_ea);
+    fflush(stderr);
+    if (abort_on_miss) abort();
+}
+
 int spu_workload_dispatch(const uint8_t* image, uint32_t image_size,
                           uint32_t args_ea)
 {
@@ -442,6 +480,7 @@ int spu_workload_dispatch(const uint8_t* image, uint32_t image_size,
             "[spu_workload] dispatch MISS fp=0x%016llX size=%u "
             "(no lifted SPU binary registered for this image)\n",
             (unsigned long long)fp, image_size);
+        spu_workload_report_miss("sync", fp, image_size, args_ea);
         return 0;
     }
 
@@ -1262,6 +1301,7 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
           if (++miss_n <= 32 || miss_n % 100000 == 0)
             fprintf(stderr, "[spurs-job] dispatch MISS fp=0x%016llX size=%u job=0x%08X (#%llu)\n",
                     (unsigned long long)fp, image_size, job_ea, miss_n); }
+        spu_workload_report_miss("SPURS job", fp, image_size, job_ea);
         /* SPU_DUMP_MISS=<dir>: write the unrecognised image out so it can be
          * lifted and registered. SPURS job binaries are raw code+data blobs
          * the title loads from its own data files -- unlike sys_spu_image
@@ -1717,6 +1757,7 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
           } }
         fprintf(stderr, "[spu_workload] async dispatch MISS fp=0x%016llX size=%u\n",
                 (unsigned long long)fp, image_size);
+        spu_workload_report_miss("async task", fp, image_size, args_ea);
         return 0;
     }
 
