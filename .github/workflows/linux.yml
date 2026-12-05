@@ -114,10 +114,15 @@ jobs:
           CI: "1"          # makes a skipped conformance run fail instead of passing
         run: |
           set -e
+          failed=0
           for t in tools/test_*.py; do
             echo "--- $t"
-            python "$t"
+            if ! python "$t"; then
+              echo "::error file=$t::Standalone SDK test failed"
+              failed=1
+            fi
           done
+          exit "$failed"
 
       # ps3_env_once: one getenv per name, compiled as C and as C++ (ppu_fs.cpp
       # includes it too).
@@ -275,27 +280,33 @@ jobs:
           read -r -a sdl_libs <<< "$(sdl2-config --libs)"
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include "${sdl_cflags[@]}" -o /tmp/test_pad_rumble libs/input/tests/test_pad_rumble.c "${sdl_libs[@]}" -lm
           /tmp/test_pad_rumble
-          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include $(sdl2-config --cflags) -o /tmp/test_pad_sensor_mode libs/input/tests/test_pad_sensor_mode.c $(sdl2-config --libs) -lm
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include "${sdl_cflags[@]}" -o /tmp/test_pad_sensor_mode libs/input/tests/test_pad_sensor_mode.c "${sdl_libs[@]}" -lm
           /tmp/test_pad_sensor_mode
 
       # cellPad SDL hot-plug: a controller switched off and on again is
       # reopened into its old port (fake SDL that behaves like sdl2-compat).
       - name: Run the pad hot-plug test
         run: |
-          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include $(sdl2-config --cflags) -o /tmp/test_pad_hotplug libs/input/tests/test_pad_hotplug.c $(sdl2-config --libs) -lm
+          read -r -a sdl_cflags <<< "$(sdl2-config --cflags)"
+          read -r -a sdl_libs <<< "$(sdl2-config --libs)"
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include "${sdl_cflags[@]}" -o /tmp/test_pad_hotplug libs/input/tests/test_pad_hotplug.c "${sdl_libs[@]}" -lm
           /tmp/test_pad_hotplug
 
       # cellPad asks SDL for face buttons by position (not by printed label)
       # before the controller subsystem starts.
       - name: Run the pad face-button hint test
         run: |
-          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include $(sdl2-config --cflags) -o /tmp/test_pad_face_button_hint libs/input/tests/test_pad_face_button_hint.c $(sdl2-config --libs) -lm
+          read -r -a sdl_cflags <<< "$(sdl2-config --cflags)"
+          read -r -a sdl_libs <<< "$(sdl2-config --libs)"
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include "${sdl_cflags[@]}" -o /tmp/test_pad_face_button_hint libs/input/tests/test_pad_face_button_hint.c "${sdl_libs[@]}" -lm
           /tmp/test_pad_face_button_hint
 
       # cellPad keyboard fallback on port 0 (SDL source, fake keyboard and focus).
       - name: Run the pad keyboard test
         run: |
-          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -DPS3RECOMP_PAD_KEYBOARD_SDL -I include $(sdl2-config --cflags) -o /tmp/test_pad_keyboard libs/input/tests/test_pad_keyboard.c $(sdl2-config --libs) -lm
+          read -r -a sdl_cflags <<< "$(sdl2-config --cflags)"
+          read -r -a sdl_libs <<< "$(sdl2-config --libs)"
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -DPS3RECOMP_PAD_KEYBOARD_SDL -I include "${sdl_cflags[@]}" -o /tmp/test_pad_keyboard libs/input/tests/test_pad_keyboard.c "${sdl_libs[@]}" -lm
           /tmp/test_pad_keyboard
 
 
