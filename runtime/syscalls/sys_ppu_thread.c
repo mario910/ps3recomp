@@ -196,7 +196,7 @@ static void* ppu_host_thread_proc(void* param)
     /* The POSIX branch creates this thread with pthread_create, so there is
      * no handle for the creator to name it through, and a new thread inherits
      * its creator's name: it names itself. */
-    ps3_thread_name(GetCurrentThread(), "PPU %s", info->name);
+    ps3_set_thread_name(GetCurrentThread(), "PPU %s", info->name);
 #endif
 
     /* Register this thread's context for lwarx/stwcx cross-thread reservation
@@ -335,7 +335,7 @@ uint64_t ppu_thread_register_main(void)
         t->joinable = 0;                    /* nobody joins the main thread */
         t->priority = 1001;                 /* default PS3 process priority */
         strncpy(t->name, "main", sizeof(t->name) - 1);
-        ps3_thread_name(GetCurrentThread(), "PPU main");
+        ps3_set_thread_name(GetCurrentThread(), "PPU main");
         ps3_ft_name(1, "main");
         ps3_tprof_thread('P', 1);
         ps3_thread_name("ppu main");      /* registered from the boot thread itself */
@@ -585,7 +585,7 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
     t->host_thread = (HANDLE)_beginthreadex(NULL, PPU_HOST_STACK_BYTES,
                                   (unsigned (__stdcall*)(void*))ppu_host_thread_proc, t,
                                   _initflag, (unsigned*)&t->host_tid);
-    if (t->host_thread) ps3_thread_name(t->host_thread, "PPU %s", t->name);
+    if (t->host_thread) ps3_set_thread_name(t->host_thread, "PPU %s", t->name);
     if (t->host_thread == NULL) {
         t->state = PPU_THREAD_STATE_FREE;
         CloseHandle(t->finish_event);

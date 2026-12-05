@@ -86,6 +86,19 @@ static void spu_decode1(uint32_t insn, uint32_t pc, spu_ins* d) {
 #define I   (d.imm)
 #define PREF(r) ((r)._u32[0])
 
+static inline int spu_cfl_unmodelled_lane(u128 a, int i8, int is_unsigned) {
+    i8 &= 0xFF;
+    if (i8 > 14) return -1;
+    for (int i = 0; i < 4; i++) {
+        const uint32_t x = a._u32[i];
+        const int sh = (int)((x >> 23) & 0xFFu) + 23 - i8;
+        if (sh < 264) continue;
+        if (is_unsigned && ((x >> 31) != 0 || sh == 264)) continue;
+        return i;
+    }
+    return -1;
+}
+
 static int spu_step(spu_context* ctx) {
     uint32_t pc = ctx->pc, m = pc & SPU_LS_MASK;
     const uint8_t* p = ctx->ls;

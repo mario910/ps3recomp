@@ -99,6 +99,52 @@ void spu_lockline_lock(void)
     }
 }
 void spu_lockline_unlock(void) { atomic_store_explicit(&g_lockline, 0, memory_order_release); }
+#else
+#include <pthread.h>
+#include <time.h>
+/* Every SPU reservation and every PPU coherent store takes this one lock, so
+ * it is acquired very often and held very briefly (a line copy and a short
+ * list walk). But its owner is an ordinary host thread: with more guest
+ * threads than cores it can be preempted while holding the lock, and a bare
+ * test-and-set loop then keeps every waiter spinning on a full core -- the
+ * cores the owner needs to run again -- for the rest of its time slice.
+ *
+ * So: retry for up to 20 us, with exponentially spaced attempts so the
+ * waiters do not keep pulling the lock's cache line away from its owner, and
+ * then park on the mutex. A running owner releases well inside the spin; a
+ * preempted one no longer costs the waiters their cores. The mutex keeps the
+ * same non-recursive exclusion and acquire/release publication. */
+static pthread_mutex_t g_lockline = PTHREAD_MUTEX_INITIALIZER;
+static inline uint64_t spu_lockline_now_ns(void)
+{
+#if defined(__APPLE__)
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+#endif
+}
+static inline void spu_lockline_relax(void)
+{
+#if defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#endif
+}
+void spu_lockline_lock(void)
+{
+    if (!pthread_mutex_trylock(&g_lockline)) return;
+    const uint64_t give_up = spu_lockline_now_ns() + 20000u;
+    for (unsigned backoff = 16;; backoff = backoff < 1024u ? backoff * 2u : backoff) {
+        for (unsigned i = 0; i < backoff; ++i) spu_lockline_relax();
+        if (!pthread_mutex_trylock(&g_lockline)) return;
+        if (spu_lockline_now_ns() >= give_up) break;
+    }
+    if (pthread_mutex_lock(&g_lockline)) abort();
+}
+void spu_lockline_unlock(void) { if (pthread_mutex_unlock(&g_lockline)) abort(); }
 #endif
 
 /* ===========================================================================
@@ -168,6 +214,56 @@ static __declspec(thread) unsigned long t_coh_registrations;
 static _Thread_local unsigned long t_coh_registrations;
 #endif
 
+#define SPU_COH_LIVE_SLOTS 65536u
+static uint32_t s_coh_live[SPU_COH_LIVE_SLOTS];
+static int s_coh_live_on = -1;
+unsigned long g_spu_coh_live_skips;
+
+int spu_coh_live_enabled(void)
+{
+    int on = __atomic_load_n(&s_coh_live_on, __ATOMIC_RELAXED);
+    if (__builtin_expect(on < 0, 0)) {
+        const char* e = getenv("PS3RECOMP_SPU_LIVE_HOLDERS");
+        on = e && e[0] == '1' && !e[1];
+        __atomic_store_n(&s_coh_live_on, on, __ATOMIC_RELAXED);
+        if (on) { fprintf(stderr, "[spu-coh] live reservation holder counts on\n"); fflush(stderr); }
+    }
+    return on;
+}
+
+static inline uint32_t* spu_coh_live_slot(uint32_t ea)
+{
+    return &s_coh_live[(ea >> SPU_COH_LINE_SHIFT) & (SPU_COH_LIVE_SLOTS - 1u)];
+}
+
+void spu_coh_live_end(spu_context* c)
+{
+    if (!c || !c->coh_live_counted) return;
+    c->coh_live_counted = 0;
+    __atomic_fetch_sub(spu_coh_live_slot(c->coh_live_line), 1u, __ATOMIC_RELEASE);
+}
+
+/* Owner thread, at a GETLLAR, before the line is read. */
+static void spu_coh_live_begin(spu_context* c, uint32_t ea)
+{
+    if (!c || spu_coh_live_enabled() <= 0) return;
+    const uint32_t line = ea & ~127u;
+    if (c->coh_live_counted && c->coh_live_line == line) return;
+    spu_coh_live_end(c);
+    __atomic_fetch_add(spu_coh_live_slot(line), 1u, __ATOMIC_SEQ_CST);
+    c->coh_live_line = line;
+    c->coh_live_counted = 1;
+}
+
+/* After the writer's fence: may this notify skip the holder walk? */
+static inline int spu_coh_live_idle(uint32_t line)
+{
+    if (spu_coh_live_enabled() <= 0) return 0;
+    if (__atomic_load_n(spu_coh_live_slot(line), __ATOMIC_RELAXED) != 0) return 0;
+    __atomic_fetch_add(&g_spu_coh_live_skips, 1ul, __ATOMIC_RELAXED);
+    return 1;
+}
+
 void spu_coh_reserve(spu_context* ctx, uint32_t ea)
 {
     /* Read before writing. The kernel reserves the same few lines over and
@@ -200,10 +296,38 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
         s_coh_ctxs = grown;
         s_coh_cap = cap;
     }
-    entry->ctx = ctx;
-    entry->next = s_coh_ctxs;
-    s_coh_ctxs = entry;
+    s_coh_ctxs[s_coh_n++] = ctx;
+    __atomic_store_n(&ctx->coh_listed, 1, __ATOMIC_RELAXED);
     ++t_coh_registrations;
+}
+
+void spu_coh_watch_add(spu_coh_watch* watch, uint32_t ea,
+                       void (*wake)(void*), void* opaque)
+{
+    /* Arming the existing bitmap makes PPU stores/CAS and MFC writes use
+     * the same serialized commit/notify path as SPU reservations. */
+    spu_coh_reserve(NULL, ea);
+    watch->line = ea & ~127u;
+    watch->wake = wake;
+    watch->opaque = opaque;
+    watch->next = s_coh_watches;
+    s_coh_watches = watch;
+}
+
+void spu_coh_watch_remove(spu_coh_watch* watch)
+{
+    for (spu_coh_watch** link = &s_coh_watches; *link; link = &(*link)->next) {
+        if (*link != watch) continue;
+        *link = watch->next;
+        watch->next = NULL;
+        return;
+    }
+}
+
+static void spu_coh_wake_watches(uint32_t line)
+{
+    for (spu_coh_watch* w = s_coh_watches; w; w = w->next)
+        if (w->line == line) w->wake(w->opaque);
 }
 
 unsigned long spu_coh_thread_registrations(void) { return t_coh_registrations; }

@@ -10,9 +10,12 @@
  */
 
 #include "cellSpurs.h"
+#include "ps3emu/thread_name.h"
+#include "ps3emu/nid.h"
 #include "../../runtime/platform/thread_name.h"
 #include "../../runtime/platform/win32_compat.h"
 #include "../../runtime/ps3_log.h"
+#include "spu_coherency.h"
 #include "spu_workload.h"   /* SPU image -> lifted-entry dispatch (runtime/spu) */
 #include "spurs_job_pool.h"
 #include "spurs_job_ls.h"
@@ -62,7 +65,6 @@ uint32_t g_ydkj_real_spurs_ea   = 0;   /* real CellSpurs instance EA (for the ta
 #include <pthread.h>
 #include <time.h>
 #endif
-#include "ps3emu/thread_name.h"
 
 /* ---------------------------------------------------------------------------
  * Internal workload tracking
@@ -3768,7 +3770,7 @@ static void jc_execute(u32 entry_ea, u32 jc_ea, u32 size_desc, u32* resume_pc)
              * completion into one event per pass leaves it waiting for
              * completions that, from its point of view, never arrive. */
             jc_signal_done(jc_ea, idx);
-            pc += 8; idle_pc = pc; continue;
+            pc += 8; continue;
         }
         if (op == 6) {                              /* JOBLIST */
             /* CellSpursJobList: BE count, descriptor stride, u64 EA.
@@ -3839,16 +3841,14 @@ static void jc_execute(u32 entry_ea, u32 jc_ea, u32 size_desc, u32* resume_pc)
                     printf("[cellSpurs] chain 0x%08X: END after %d job(s) pc=%08X cmd=%016llX\n",
                            jc_ea, jobs, pc, (unsigned long long)cmd);
                 if (jobs) jc_signal_done(jc_ea, jobs - 1);
-                jc_stop(slot, pc, ret_pc, 1, cmd);
                 return;
             }
             if (ext == (7 | (14 << 3))) {                     /* RET */
-                if (!ret_pc) { jc_stop(slot, pc, 0, 1, cmd); return; }
+                if (!ret_pc) return;
                 pc = ret_pc; ret_pc = 0; continue;
             }
             if (ext == (7 | (0 << 3))) {                      /* ABORT */
                 printf("[cellSpurs] chain 0x%08X: ABORT\n", jc_ea);
-                jc_stop(slot, pc, ret_pc, 1, cmd);
                 return;
             }
         }
@@ -3866,7 +3866,6 @@ static void jc_execute(u32 entry_ea, u32 jc_ea, u32 size_desc, u32* resume_pc)
          * FLUSH(5) / SET_LABEL */
         pc += 8;
     }
-    jc_stop(slot, idle_pc, ret_pc, 0, 0);
     printf("[cellSpurs] chain 0x%08X: 4096 commands with no job run after %d "
            "job(s) pc=%08X last=%016llX -- malformed?\n",
            jc_ea, jobs, pc, (unsigned long long)vm_read64(pc));
@@ -3946,7 +3945,7 @@ static s32 jc_start(u64 jc_ea, const char* who)
                     _InterlockedExchange(&s_jobchains[i].running, 0);
             } else {
                 HANDLE th = CreateThread(NULL, 1u << 20, jc_thread, (LPVOID)(intptr_t)i, 0, NULL);
-                if (th) { ps3_thread_name(th, "SPURS chain %08X", s_jobchains[i].jc_ea); CloseHandle(th); }
+                if (th) { ps3_set_thread_name(th, "SPURS chain %08X", s_jobchains[i].jc_ea); CloseHandle(th); }
                 else s_jobchains[i].running = 0;
             }
         }
@@ -4006,10 +4005,6 @@ s32 cellSpursShutdownJobChain(u64 jc_ea)
     if (PS3_LOG_FIRST(_n, 8)) printf("[cellSpurs] ShutdownJobChain(jc=0x%08X)\n", (u32)jc_ea);
     for (int i = 0; i < MAX_JOBCHAINS; i++) {
         if (s_jobchains[i].jc_ea == (u32)jc_ea) {
-            /* No more passes for Runs that have not been taken up, and a later
-             * Run starts at the entry, as it did before chains kept their pc. */
-            _InterlockedExchange(&s_jobchains[i].kicked, 0);
-            _InterlockedExchange(&s_jobchains[i].from_entry, 1);
             s_jobchains[i].running = 0;   /* stop the walker; Join can now succeed */
             return CELL_OK;
         }
@@ -4040,9 +4035,6 @@ s32 cellSpursJoinJobChain(u64 jc_ea)
             usleep(0);
 #endif
         }
-        /* Joined: the chain is finished, and a later Run starts it at its
-         * entry again, as every Run did before chains kept their pc. */
-        _InterlockedExchange(&s_jobchains[i].from_entry, 1);
     }
     return CELL_OK;
 }
@@ -4052,19 +4044,6 @@ s32 cellSpursJobChainGetError(u64 jc_ea, u64 cause_out_ea)
     static int _n = 0;
     if (PS3_LOG_FIRST(_n, 8)) printf("[cellSpurs] JobChainGetError(jc=0x%08X)\n", (u32)jc_ea);
     if (cause_out_ea) vm_write32((u32)cause_out_ea, 0);
-    return CELL_OK;
-}
-
-s32 cellSpursGetJobChainId(u64 jc_ea, u64 id_out_ea)
-{
-    if (!jc_ea || !id_out_ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
-    for (int i = 0; i < MAX_JOBCHAINS; i++) {
-        if (s_jobchains[i].jc_ea == (u32)jc_ea) {
-            vm_write32((u32)id_out_ea, (u32)i);
-            return CELL_OK;
-        }
-    }
-    vm_write32((u32)id_out_ea, 0);
     return CELL_OK;
 }
 

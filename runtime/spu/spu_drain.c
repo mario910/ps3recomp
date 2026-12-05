@@ -6,18 +6,7 @@
  * functions (not macros) means the SPU_DRAIN/SPU_RET call sites are already in
  * place -- later milestones only replace the bodies. */
 #include "spu_context.h"
-#include "spu_lockstep.h"
 #include <setjmp.h>
-/* setjmp/longjmp also save and restore the signal mask on POSIX: one
- * sigprocmask system call per halt, stack reset or task resume. These frames
- * never cross a signal handler, so the mask is the same at both ends. */
-#if defined(_WIN32)
-#define SPU_SETJMP(env) setjmp(env)
-#define SPU_LONGJMP(env, v) longjmp(env, v)
-#else
-#define SPU_SETJMP(env) _setjmp(env)
-#define SPU_LONGJMP(env, v) _longjmp(env, v)
-#endif
 
 /* See spu_context.h `irq_frame`. */
 typedef struct spu_irq_frame {
@@ -95,7 +84,10 @@ void spu_task_launch_check(spu_context* ctx, void* fn)
 
     if (!s_no_ls0 && ctx->steps++ && (ctx->pc & SPU_LS_MASK) == 0 &&
         !ctx->policy_mode && ctx->image_id > 0) {
-        spu_job_ls0_note(ctx);
+        static int _n = 0;
+        if (PS3_LOG_FIRST(_n, 8))
+            fprintf(stderr, "[spurs-job] img=%d branched to LS 0 -- job complete\n",
+                    ctx->image_id);
         if (s_et >= 0 && ctx->image_id == s_et) {
             fprintf(stderr, "[spu-exit] img=%d last PCs:", ctx->image_id);
             for (int i = 32; i >= 1; i--)
@@ -267,7 +259,7 @@ int spu_irq_regs_maybe_restore(spu_context* ctx)
                       if (s_it && PS3_LOG_FIRST(_n, 200))
                           fprintf(stderr, "[irq] IRET at depth %u unwinds to taking frame depth %u (srr0=0x%05X)\n",
                                   ctx->host_depth, f->depth, ctx->pc & SPU_LS_MASK); }
-                    SPU_LONGJMP(f->env, 1);
+                    longjmp(f->env, 1);
                 }
                 if (!f && ctx->host_depth > 0) {
                     /* Taken by the top-level driver loop (depth 0), which
@@ -287,43 +279,6 @@ int spu_irq_regs_maybe_restore(spu_context* ctx)
         }
     }
     return 0;
-}
-
-/* SPU_IRQWAIT_DIAG=1: an SPU with interrupts enabled and nothing pending to
- * take, every 2^22 such dispatches on a host thread (24 lines at most): pc,
- * event status and mask, and the MFC list-stall mask and status, which is
- * enough to see which event the guest is waiting for and that it never
- * arrives. SPU_IRQWAIT_LS=<hex LS address> adds the 16 bytes there (the
- * waiter's own state, once its layout is known). */
-void spu_irqwait_diag(spu_context* ctx)
-{
-    if (g_spu_irqwait_diag < 0) {
-        const char* e = getenv("SPU_IRQWAIT_DIAG");
-        g_spu_irqwait_diag = (e && *e && *e != '0') ? 1 : 0;
-    }
-    if (!g_spu_irqwait_diag) return;
-    static _Thread_local unsigned long long s_n = 0;
-    static int s_printed = 0;
-    if ((++s_n & ((1ull << 22) - 1)) != 0 || s_printed >= 24) return;
-    s_printed++;
-    static long s_ls = -2;
-    if (s_ls == -2) {
-        const char* e = getenv("SPU_IRQWAIT_LS");
-        s_ls = e && *e ? (long)(strtoul(e, NULL, 16) & (SPU_LS_SIZE - 16) & ~0xFul) : -1;
-    }
-    char extra[64] = "";
-    if (s_ls >= 0) {
-        const uint8_t* p = ctx->ls + s_ls;
-        snprintf(extra, sizeof extra, " LS[%05lX]=%02X%02X%02X%02X %02X%02X%02X%02X "
-                 "%02X%02X%02X%02X %02X%02X%02X%02X", s_ls,
-                 p[0],p[1],p[2],p[3], p[4],p[5],p[6],p[7],
-                 p[8],p[9],p[10],p[11], p[12],p[13],p[14],p[15]);
-    }
-    fprintf(stderr, "[irq-wait] img=%d pc=0x%05X dispatches=%llu status=0x%X mask=0x%X "
-            "list_stall_mask=0x%X list_stall_stat=0x%X%s\n",
-            ctx->image_id, (unsigned)(ctx->pc & SPU_LS_MASK), s_n, ctx->event_status,
-            ctx->event_mask, ctx->list_stall_mask, ctx->list_stall_stat, extra);
-    fflush(stderr);
 }
 
 void (*spu_take_interrupt(spu_context* ctx,
@@ -378,15 +333,45 @@ void (*spu_take_interrupt(spu_context* ctx,
     return spu_indirect_branch;
 }
 
-/* See the declaration in spu_context.h. */
+void spu_irqwait_diag(spu_context* ctx)
+{
+    if (g_spu_irqwait_diag < 0) {
+        const char* e = getenv("SPU_IRQWAIT_DIAG");
+        g_spu_irqwait_diag = (e && *e && *e != '0') ? 1 : 0;
+    }
+    if (!g_spu_irqwait_diag) return;
+    static _Thread_local unsigned long long s_n = 0;
+    static int s_printed = 0;
+    if ((++s_n & ((1ull << 22) - 1)) != 0 || s_printed >= 24) return;
+    s_printed++;
+    static long s_ls = -2;
+    if (s_ls == -2) {
+        const char* e = getenv("SPU_IRQWAIT_LS");
+        s_ls = e && *e ? (long)(strtoul(e, NULL, 16) & (SPU_LS_SIZE - 16) & ~0xFul) : -1;
+    }
+    char extra[64] = "";
+    if (s_ls >= 0) {
+        const uint8_t* p = ctx->ls + s_ls;
+        snprintf(extra, sizeof extra, " LS[%05lX]=%02X%02X%02X%02X %02X%02X%02X%02X "
+                 "%02X%02X%02X%02X %02X%02X%02X%02X", s_ls,
+                 p[0],p[1],p[2],p[3], p[4],p[5],p[6],p[7],
+                 p[8],p[9],p[10],p[11], p[12],p[13],p[14],p[15]);
+    }
+    fprintf(stderr, "[irq-wait] img=%d pc=0x%05X dispatches=%llu status=0x%X mask=0x%X "
+            "list_stall_mask=0x%X list_stall_stat=0x%X%s\n",
+            ctx->image_id, (unsigned)(ctx->pc & SPU_LS_MASK), s_n, ctx->event_status,
+            ctx->event_mask, ctx->list_stall_mask, ctx->list_stall_stat, extra);
+    fflush(stderr);
+}
+
 uint32_t g_spu_depth_guard_limit;
-SPU_DRAIN_COLD void spu_depth_guard(spu_context* ctx)
+/* See the declaration in spu_context.h. */
+void spu_depth_guard(spu_context* ctx)
 {
     if (!g_spu_depth_guard_limit) {
         const char* e = getenv("SPU_HOST_DEPTH_MAX");
         g_spu_depth_guard_limit = e ? (uint32_t)strtoul(e, 0, 0) : 2000u;
     }
-    const uint32_t s_max = g_spu_depth_guard_limit;
 
     /* Ring of recent drain sites. When the depth trips, the useful question is
      * not "where are we" but "what cycle got us here" -- one pc names a point,
@@ -399,7 +384,7 @@ SPU_DRAIN_COLD void spu_depth_guard(spu_context* ctx)
     s_ring[s_n % RING] = ((uint32_t)ctx->pc & SPU_LS_MASK);
     s_n++;
 
-    if (ctx->host_depth < s_max) return;
+    if (ctx->host_depth < g_spu_depth_guard_limit) return;
     static int s_reported = 0;
     if (s_reported < 1) {   /* one report: five SPU threads all trip together */
         s_reported++;
@@ -443,9 +428,6 @@ int spu_tailret_enabled(void)
  * reaches return_pc; only a pc with no lifted code behind it is unwound. */
 typedef void (*spu_drain_fn)(spu_context*);
 extern spu_drain_fn spu_lookup(uint32_t addr, int image_id);
-/* The dispatch resolver (spu_channels.c, spu_interp.h): resident code spans first, then task, overlay, image. */
-extern spu_drain_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa);
-
 
 /* The two per-step hooks of this loop, as the loop runs them hundreds of
  * times per job (image41 ~540 steps, image39 ~9800). Same effects as calling
@@ -521,13 +503,7 @@ void spu_drain_step_hooks(spu_context* ctx, void* fn)
 
 void spu_drain_call(spu_context* ctx, uint32_t return_pc)
 {
-    if (__builtin_expect(g_spu_direct < 0, 0)) spu_direct_init();
-    spu_depth_guard_check(ctx);
-    /* On the way out, the enclosing drain's return pc is the innermost one
-     * again. It used to be 0 until that drain's next step re-set it, and with
-     * SPU_DIRECT the code after a call can tail-call on for a long while
-     * before it takes a step. */
-    const uint32_t outer_ret_pc = ctx->drain_ret_pc;
+    spu_depth_guard(ctx);
     /* The frame an interrupt taken in THIS loop returns to. It stays armed
      * after the handler's first host function returns -- the handler keeps
      * running as trampolines of this loop -- until its iret fires or the
@@ -541,10 +517,10 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
     const uint32_t outer_ret_pc = ctx->drain_ret_pc;
 #define SPU_DRAIN_POP_IRQ() do { if (ctx->irq_frame == &f) ctx->irq_frame = f.prev; ctx->drain_ret_pc = outer_ret_pc; } while (0)
     for (;;) {
-        while (*tramp) {
-            if (*tramp == spu_indirect_branch &&
+        while (g_spu_trampoline_fn) {
+            if (g_spu_trampoline_fn == spu_indirect_branch &&
                 (ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK)) {
-                *tramp = 0;
+                g_spu_trampoline_fn = 0;
                 SPU_DRAIN_POP_IRQ();
                 return;
             }
@@ -563,15 +539,13 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
                         f.image_id = ctx->image_id;
                         ctx->irq_frame = &f;
                     }
-                    if (SPU_SETJMP(f.env) == 0) {
-                        extern void spu_jmp_no_unwind(void*);   /* spu_channels.c */
-                        spu_jmp_no_unwind(f.env);
+                    if (setjmp(f.env) == 0) {
                         vf(ctx);
                     } else {
                         /* iret fired deeper: registers restored, pc = srr0 */
                         ctx->host_depth = f.depth;
                         ctx->image_id = f.image_id;
-                        *tramp = spu_indirect_branch;
+                        g_spu_trampoline_fn = spu_indirect_branch;
                         SPU_DRAIN_POP_IRQ();
                     }
                     continue;
@@ -585,16 +559,14 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
         }
         {
             uint32_t pc = ctx->pc & SPU_LS_MASK;
-            /* The resolver spu_indirect_branch uses: inside a resident code span
-             * the context's own image is stale (a job loaded over the policy
-             * module that started it), so its lift there must not count. */
-            spu_drain_fn fn = spu_lifted_lookup(ctx, pc);
+            spu_drain_fn fn = ctx->resident_ovl ? spu_lookup(pc, ctx->resident_ovl) : 0;
+            if (!fn) fn = spu_lookup(pc, ctx->image_id);
             if (fn) {
                 { static int _n = 0; if (PS3_LOG_FIRST(_n, 8))
                     fprintf(stderr, "[spu] drain-resume return_pc=0x%05X at lifted entry 0x%05X img=%d depth=%d ovl=%d\n",
                             (unsigned)(return_pc & SPU_LS_MASK), pc, ctx->image_id, ctx->host_depth,
                             (int)ctx->resident_ovl); }
-                *tramp = spu_indirect_branch;
+                g_spu_trampoline_fn = spu_indirect_branch;
                 continue;
             }
         }

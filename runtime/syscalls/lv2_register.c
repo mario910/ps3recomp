@@ -721,7 +721,7 @@ static void* spu_exec_thread_proc(void* arg)
 #ifdef _WIN32
     { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }  /* let SO reach the reporter */
 #else
-    ps3_thread_name(GetCurrentThread(), "SPU thread");      /* pthread_create'd: names itself */
+    ps3_set_thread_name(GetCurrentThread(), "SPU thread");      /* pthread_create'd: names itself */
 #endif
     spu_thread_t* t = (spu_thread_t*)arg;
     { const spu_group_t* g = spu_find_group(t->group_id);
@@ -1079,7 +1079,7 @@ static int64_t sys_spu_thread_group_start_handler(ppu_context* ctx)
                 t->host_thread = CreateThread(NULL, spu_host_stack_bytes(),
                                               spu_exec_thread_proc, t,
                                               STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-                if (t->host_thread) ps3_thread_name(t->host_thread, "SPU thread");
+                if (t->host_thread) ps3_set_thread_name(t->host_thread, "SPU thread");
 #else
                 pthread_mutex_init(&t->finish_event.mu, NULL);
                 pthread_cond_init(&t->finish_event.cv, NULL);

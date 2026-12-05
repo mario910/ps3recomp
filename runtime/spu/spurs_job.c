@@ -53,6 +53,7 @@
 #include <malloc.h>
 #endif
 #include "ps3emu/log_first.h"
+#include "ps3emu/ps3_env_once.h"
 #include "ps3emu/ps3_ftrace.h"
 #ifndef _WIN32
 #include "../platform/win32_compat.h"

@@ -6,6 +6,7 @@
 #define _DEFAULT_SOURCE /* tm_gmtoff on glibc */
 #endif
 #include "sys_timer.h"
+#include "ps3emu/thread_name.h"
 #include "sys_ppu_thread.h"   /* ppu_thread_note_block */
 #include <time.h>
 #include "sys_event.h"
@@ -119,10 +120,7 @@ uint64_t ppu_timebase_now(void)
      * launch start at 0, so the upper word read 0 for the first ~54 s and
      * clock-derived seeds repeated run to run. */
     ensure_qpc_init();
-    LARGE_INTEGER now;
-    now.QuadPart = ps3_host_guest_counter();
-    if (!t0) t0 = now.QuadPart;   /* benign race: same anchor either way */
-    uint64_t d = (uint64_t)(now.QuadPart - t0);
+    const uint64_t d = (uint64_t)ps3_host_guest_counter();
     uint64_t q = (uint64_t)s_qpc_freq.QuadPart;
     return (d / q) * PS3_TIMEBASE_FREQ + (d % q) * PS3_TIMEBASE_FREQ / q;
 #else

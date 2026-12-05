@@ -427,6 +427,11 @@ typedef struct spu_context {
      * manager then ran its buffer loop a second time on the job's registers
      * and died in its own assert (the song-freeze). */
     uint32_t drain_ret_pc;
+    /* Reservation bookkeeping for the runtime coherence registry. */
+    int coh_listed;
+    uint32_t coh_live_line;
+    int coh_live_counted;
+    volatile int stop_request;
 } spu_context;
 
 /* event_status is written from more than one host thread: the SPU's own
@@ -590,6 +595,13 @@ SPU_GATE int g_spu_ls_probe   = -1;  /* spu_ls_read_probe (SPU_LS_LOWREAD)      
 SPU_GATE int g_spu_smc_watch  = -1;  /* spu_ls_write_probe_smc (SPU_SMC_WATCH)  */
 SPU_GATE int g_wws_code_probe = 0;   /* WWS code-buffer resolution, capped      */
 SPU_GATE int g_wws_read_probe = 0;
+static inline int spu_ls_wws_probe_on(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) enabled = getenv("SPU_WWS_PROBE") != NULL;
+    return enabled;
+}
+
 static __attribute__((noinline, cold)) void spu_ls_read_probe(const spu_context* ctx, uint32_t lsa)
 {
     if (g_spu_ls_probe < 0) g_spu_ls_probe = getenv("SPU_LS_LOWREAD") ? 1 : 0;
