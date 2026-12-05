@@ -40,10 +40,17 @@ SPU_COH_SHARED const unsigned char* g_spu_coh_bits = 0;
 
 static inline int spu_coh_line_reserved(uint32_t addr)
 {
-    const unsigned char* bits = g_spu_coh_bits;
-    if (!bits) return 0;
     const uint32_t line = addr >> SPU_COH_LINE_SHIFT;
-    return (bits[line >> 3] >> (line & 7)) & 1;
+#if defined(_MSC_VER) && !defined(__clang__)
+    const unsigned char* bits = *(const unsigned char* volatile*)&g_spu_coh_bits;
+    if (!bits) return 0;
+    const unsigned char byte = ((const volatile unsigned char*)bits)[line >> 3];
+#else
+    const unsigned char* bits = __atomic_load_n(&g_spu_coh_bits, __ATOMIC_ACQUIRE);
+    if (!bits) return 0;
+    const unsigned char byte = __atomic_load_n(&bits[line >> 3], __ATOMIC_ACQUIRE);
+#endif
+    return (byte >> (line & 7)) & 1;
 }
 
 #ifdef __cplusplus

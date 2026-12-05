@@ -278,8 +278,10 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
      * Holder registration below must still run on EVERY reservation. */
     if (!(__atomic_load_n(&s_coh_bitmap[line >> 3], __ATOMIC_ACQUIRE) & mask))
         __atomic_fetch_or(&s_coh_bitmap[line >> 3], mask, __ATOMIC_RELEASE);
-    if (!__atomic_load_n(&s_coh_armed.value, __ATOMIC_ACQUIRE))
+    if (!__atomic_load_n(&s_coh_armed.value, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&g_spu_coh_bits, s_coh_bitmap, __ATOMIC_RELEASE);
         __atomic_store_n(&s_coh_armed.value, 1, __ATOMIC_RELEASE);
+    }
 
     if (!ctx) return;
     spu_coh_live_begin(ctx, ea);   /* counted before the caller reads the line */

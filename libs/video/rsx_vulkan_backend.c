@@ -55,6 +55,7 @@
 #include "rsx_shader_spirv.h"
 #include "ps3emu/ps3_ftrace.h"
 #include "rsx_draw_engine.h"
+#include "metal_frame_rate.h"
 #include "vulkan/rsx_vk_fallback_vert.spv.h"
 #include "vulkan/rsx_vk_fallback_frag.spv.h"
 
@@ -301,6 +302,8 @@ typedef struct vk_state {
     u64              window_presented;
     const char*      dump_path;
     u32              dump_every;       /* write every nth presented frame */
+    int              fps_on;
+    MetalFrameRate   fps;              /* protected by present_mu */
     int              dump_once, dump_once_inflight;
     uint64_t         dump_once_epoch, dump_once_deadline;
 } vk_state;
@@ -2623,6 +2626,23 @@ static void vk_fsr_release(void)
 }
 #endif
 
+static double vk_present_seconds(void)
+{
+    return (double)ps3_ft_now() * 1e-9;
+}
+
+/* Window samples measure successful host present calls. */
+static void vk_fps_report(int final)
+{
+    const double now = vk_present_seconds();
+    if (final ? (!s_vk.fps.guest && !s_vk.fps.displayed) : now - s_vk.fps.epoch < 1.0)
+        return;
+    const MetalFrameRateSample rate = metal_frame_rate_sample(&s_vk.fps, now);
+    fprintf(stderr, "[RSX FPS] display=%.2f guest=%.2f avg_ms=%.2f p95_ms=%.2f max_ms=%.2f age_s=%.2f clock=host_present_call window=%d\n",
+            rate.display_fps, rate.guest_fps, rate.average_ms, rate.p95_ms,
+            rate.worst_ms, rate.age_seconds, s_vk.windowed && s_vk.swapchain ? 1 : 0);
+}
+
 /* Blit the offscreen target into the next swapchain image and present it. */
 static void vk_present_window(void)
 {
@@ -2768,7 +2788,10 @@ static void vk_present_window(void)
     const uint64_t present_start=vk_perf_now();
     r = vk_queue_present(&pi);
     vk_perf_add(&s_perf.present_ns,present_start);
-    if(r==VK_SUCCESS||r==VK_SUBOPTIMAL_KHR)__atomic_fetch_add(&s_vk.window_presented,1,__ATOMIC_RELAXED);
+    if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
+        __atomic_fetch_add(&s_vk.window_presented, 1, __ATOMIC_RELAXED);
+        if (s_vk.fps_on) metal_frame_rate_presented(&s_vk.fps, vk_present_seconds());
+    }
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) vk_swapchain_lost();
     else if (r != VK_SUCCESS) VK_LOG("vkQueuePresentKHR failed (VkResult %d)\n", (int)r);
 }
@@ -2850,7 +2873,9 @@ static void vk_present_complete_locked(void)
         } else if (s_vk.dump_path && !s_vk.dump_once &&
                    (s_vk.presented % s_vk.dump_every) == 0) vk_dump_ppm(px);
     }
+    if (s_vk.fps_on) metal_frame_rate_guest(&s_vk.fps);
     vk_present_window();
+    if (s_vk.fps_on) vk_fps_report(0);
 #ifdef _WIN32
     if (s_vk.windowed) {
         const u64 now = GetTickCount64();
@@ -5430,6 +5455,9 @@ static int vk_init_all(u32 width, u32 height, const char* title)
      * live title wants one now and then, not all of them. */
     { const char* e = getenv("PS3RECOMP_VK_DUMP_EVERY");
       s_vk.dump_every = (e && atoi(e) > 0) ? (u32)atoi(e) : 1; }
+    const char* fps = getenv("PS3RECOMP_VK_FPS");
+    s_vk.fps_on = fps && !strcmp(fps, "1");
+    if (s_vk.fps_on) metal_frame_rate_reset(&s_vk.fps, vk_present_seconds());
 
     vk_window_open(title);           /* no-op unless PS3RECOMP_VK_WINDOW is set */
     if (vk_load_library()) return -1;
@@ -5681,6 +5709,12 @@ void rsx_vulkan_backend_shutdown(void)
 {
     vk_present_thread_drain();
     rsx_vulkan_backend_present_finish();   /* a host that began one and quit */
+    if (s_vk.fps_on) {
+        vk_mutex_lock(&s_vk.present_mu);
+        vk_fps_report(1);
+        s_vk.fps_on = 0;
+        vk_mutex_unlock(&s_vk.present_mu);
+    }
     if (rsx_get_backend() == &s_vulkan_backend) rsx_set_backend(NULL);
     if (s_vk.eng_active) { rsx_draw_engine_shutdown(); s_vk.eng_active = 0; }
     rsx_draw_engine_set_backend(NULL);
