@@ -6,6 +6,7 @@
  * functions (not macros) means the SPU_DRAIN/SPU_RET call sites are already in
  * place -- later milestones only replace the bodies. */
 #include "spu_context.h"
+#include "spu_interp.h"
 #include <setjmp.h>
 
 /* See spu_context.h `irq_frame`. */
@@ -582,13 +583,7 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
         }
         {
             uint32_t pc = ctx->pc & SPU_LS_MASK;
-            const int owner = spu_resident_code_owner(ctx, pc);
-            spu_drain_fn fn = owner ? spu_lookup(pc, owner) : 0;
-            if (!owner) {
-                if (ctx->resident_task) fn = spu_lookup(pc, ctx->resident_task);
-                if (!fn && ctx->resident_ovl) fn = spu_lookup(pc, ctx->resident_ovl);
-                if (!fn) fn = spu_lookup(pc, ctx->image_id);
-            }
+            spu_drain_fn fn = (spu_drain_fn)spu_lifted_lookup(ctx, pc);
             if (fn) {
                 { static int _n = 0; if (PS3_LOG_FIRST(_n, 8))
                     fprintf(stderr, "[spu] drain-resume return_pc=0x%05X at lifted entry 0x%05X img=%d depth=%d ovl=%d\n",
