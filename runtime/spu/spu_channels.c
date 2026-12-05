@@ -323,6 +323,8 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
         /* A one-way guest stack reset invalidates every lifted host caller.
          * Re-enter its target with the same guest state on the driver stack. */
         ctx->host_depth = 0;
+        ctx->irq_frame = 0;
+        ctx->drain_ret_pc = 0;
         g_spu_trampoline_fn = 0;
         spu_indirect_branch(ctx);
         SPU_DRAIN(ctx);
@@ -939,6 +941,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
                       ctx->atomic_stat ? "FAIL" : "OK",
                       ctx->gpr[0]._u32[0] & SPU_LS_MASK, ea); }
         ctx->resv_valid = 0;                           /* reservation consumed */
+        if (ctx->coh_live_counted) spu_coh_live_end(ctx);
         if (g_spu_dma_observer)
             g_spu_dma_observer(ctx, ctx->atomic_stat == 0 ? 4 : 5, lsa, ea, MFC_ATOMIC_LINE, ls);
         spu_lockline_unlock();
@@ -961,6 +964,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
          * has already overwritten. */
         spu_coh_notify_write(ea);
         ctx->resv_valid = 0; ctx->atomic_stat = 2;   /* PUTLLUC complete */
+        if (ctx->coh_live_counted) spu_coh_live_end(ctx);
         if (g_spu_dma_observer) g_spu_dma_observer(ctx, 6, lsa, ea, MFC_ATOMIC_LINE, ls);
         spu_lockline_unlock();
         spu_taskset_line_committed(ea & ~127u);
