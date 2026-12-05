@@ -116,7 +116,7 @@ int main(void)
         /* Player 1's half, then player 2's clear of the other half. */
         eng_clear_color(NULL, hc, red);
         eng_clear_depth_stencil(NULL, hz, RSX_BE_CLEAR_DEPTH | RSX_BE_CLEAR_STENCIL, 0.25f, 7);
-        eng_clear_color_rect(NULL, hc, green, W / 2, 0, W / 2, H);
+        eng_clear_color_rect(NULL, hc, W / 2, 0, W / 2, H, green);
         eng_clear_depth_stencil_rect(NULL, hz, RSX_BE_CLEAR_DEPTH | RSX_BE_CLEAR_STENCIL,
                                      0.75f, 11, W / 2, 0, W / 2, H);
         CHECK(encode_and_wait(), "the frame with rectangle clears executes");
@@ -134,7 +134,7 @@ int main(void)
 
         /* A whole clear queued right after a rectangle one still covers the
          * whole target, and the rectangle is not folded into it. */
-        eng_clear_color_rect(NULL, hc, red, 0, 0, 1, 1);
+        eng_clear_color_rect(NULL, hc, 0, 0, 1, 1, red);
         eng_clear_color(NULL, hc, green);
         CHECK(encode_and_wait() && color_halves(c, W, g8, g8),
               "a whole clear after a rectangle clear covers the target");

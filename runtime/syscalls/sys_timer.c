@@ -9,9 +9,6 @@
 #include "ps3emu/thread_name.h"
 #include "sys_ppu_thread.h"   /* ppu_thread_note_block */
 #include <time.h>
-#if defined(__APPLE__)
-#include <mach/mach_time.h>
-#endif
 #include "sys_event.h"
 #include "../memory/vm.h"
 #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
@@ -159,15 +156,7 @@ uint64_t ps3_system_time_us(void)
 uint64_t host_monotonic_ns(void)
 {
 #ifdef __APPLE__
-    static uint32_t numer, denom;
-    if (!denom) {                       /* benign race: same values either way */
-        mach_timebase_info_data_t tb;
-        mach_timebase_info(&tb);
-        numer = tb.numer; denom = tb.denom;
-    }
-    const uint64_t t = mach_absolute_time();
-    /* Split so t * numer cannot overflow (numer is 125 on Apple silicon). */
-    return (t / denom) * numer + (t % denom) * numer / denom;
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);

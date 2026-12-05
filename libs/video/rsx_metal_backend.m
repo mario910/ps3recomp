@@ -3838,6 +3838,17 @@ static void eng_clear_color_rect(void* user, u32 surface, u32 x, u32 y, u32 w, u
         eng_clear_rect_into(&s_eng_rec[s_eng_rec_count - 1], x, y, w, h);
 }
 
+static void eng_clear_depth_stencil_rect(void* user, u32 depth, u32 flags,
+                                         float depth_value, u8 stencil,
+                                         u32 x, u32 y, u32 w, u32 h)
+{
+    if (!w || !h) return;
+    const u32 before = s_eng_rec_count;
+    eng_clear_depth_stencil(user, depth, flags, depth_value, stencil);
+    if (s_eng_rec_count != before)
+        eng_clear_rect_into(&s_eng_rec[s_eng_rec_count - 1], x, y, w, h);
+}
+
 /* ---- replay -------------------------------------------------------------- */
 
 static void eng_encode_draw(id<MTLRenderCommandEncoder> enc, const EngRecord* r,
@@ -5065,6 +5076,7 @@ static const rsx_draw_backend s_engine_backend = {
     .clear_color          = eng_clear_color,
     .clear_depth_stencil  = eng_clear_depth_stencil,
     .clear_color_rect     = eng_clear_color_rect,
+    .clear_depth_stencil_rect = eng_clear_depth_stencil_rect,
     .present              = eng_present,
     .readback             = eng_readback,
 };

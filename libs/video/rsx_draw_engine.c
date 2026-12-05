@@ -3317,8 +3317,29 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
         const float depth = !zs ? 1.0f
                           : z16 ? (float)(zs & 0xFFFFu) / 65535.0f
                                 : (float)(zs >> 8) / 16777215.0f;
-        g.be->clear_depth_stencil(g.be->user, g.zdepths[zslot].handle, flags,
-                                  depth, z16 ? 0 : (u8)(zs & 0xFFu));
+#ifdef __APPLE__
+        const eng_zdepth* z = &g.zdepths[zslot];
+        const u32 sh = rsx_dsp_reg(&g.rsx, M_SCISSOR_HORIZONTAL);
+        const u32 sv = rsx_dsp_reg(&g.rsx, M_SCISSOR_VERTICAL);
+        const u32 ax = sf.aa_sx ? sf.aa_sx : 1u, ay = sf.aa_sy ? sf.aa_sy : 1u;
+        const rsx_rt_rect r = (sh >> 16) && (sv >> 16)
+            ? rsx_rt_clear_rect(z->w, z->h, (sh & 0xFFFFu) * ax, (sv & 0xFFFFu) * ay,
+                                (sh >> 16) * ax, (sv >> 16) * ay)
+            : (rsx_rt_rect){ 0, 0, z->w, z->h };
+        if (g.be->clear_depth_stencil_rect && (!r.w || !r.h)) return;
+        if (g.be->clear_depth_stencil_rect &&
+            (r.x || r.y || r.w != z->w || r.h != z->h)) {
+            if (!z->cleared)
+                g.be->clear_depth_stencil(g.be->user, z->handle,
+                                          RSX_BE_CLEAR_DEPTH | RSX_BE_CLEAR_STENCIL, 1.0f, 0);
+            g.be->clear_depth_stencil_rect(g.be->user, z->handle, flags, depth,
+                                           z16 ? 0 : (u8)(zs & 0xFFu), r.x, r.y, r.w, r.h);
+        } else
+#endif
+        {
+            g.be->clear_depth_stencil(g.be->user, g.zdepths[zslot].handle, flags,
+                                      depth, z16 ? 0 : (u8)(zs & 0xFFu));
+        }
         g.zdepths[zslot].cleared = 1;
         if (mask & RSX_CLEAR_DEPTH) {
             /* A clear invalidates the older published depth image; the next
