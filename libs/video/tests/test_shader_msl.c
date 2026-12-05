@@ -251,7 +251,9 @@ int main(int argc, char** argv)
             check("VP MSL", g_msl, "[[attribute(0)]]");
             check("VP MSL", g_msl, "[[attribute(3)]]");
             check("VP MSL", g_msl, "[[buffer(0)]]");      /* VPConst */
-            check("VP MSL", g_msl, "[[position]]");
+            /* SPIRV-Cross may combine the position and invariant attributes. */
+            check("VP MSL", g_msl, strstr(g_msl, "[[position, invariant]]")
+                ? "[[position, invariant]]" : "[[position]]");
             check("VP MSL", g_msl, "[[user(locn0)]]");    /* COLOR0 */
             check("VP MSL", g_msl, "[[user(locn10)]]");   /* TEXCOORD7 */
         }
