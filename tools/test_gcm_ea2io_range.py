@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The bounded EA->IO lookup behind the SPU PUT hook agrees with a full-table walk."""
+"""The compact EA->IO lookup behind the SPU PUT hook agrees with a full-table walk."""
 import os
 from pathlib import Path
 import subprocess

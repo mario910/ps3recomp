@@ -1,8 +1,6 @@
-/* gcm_ea2io_range(), the EA -> IO lookup behind every SPU PUT, stops at the
- * mapping table's high-water mark instead of walking all of it. Checks that
- * it still returns what a walk of the whole table returns -- the first active
- * mapping in slot order and its remaining room -- across maps, unmaps, holes
- * and overlapping ranges, and that every active slot is below the mark.
+/* The SPU PUT lookup uses a compact view of the active IO mappings. Verify
+ * that it agrees with a full slot scan across maps, unmaps, holes and overlaps,
+ * and that the compact view contains exactly the active mappings.
  * Includes the real implementation, as test_gcm_map_flags.c does. */
 #include "../libs/video/cellGcmSys.c"
 #include "../libs/video/rsx_tiling.c"
@@ -19,7 +17,7 @@ void spu_coh_notify_write(uint32_t addr) { (void)addr; abort(); }
 void spu_lockline_lock(void) { abort(); }
 void spu_lockline_unlock(void) { abort(); }
 
-/* The lookup over every slot: what gcm_ea2io_range returned before the bound. */
+/* Reference lookup over every mapping slot. */
 static u32 full_scan(u32 ea, u32* room)
 {
     for (int i = 0; i < CELL_GCM_MAX_IO_MAPPINGS; i++) {
@@ -37,7 +35,7 @@ static int g_checks;
 static void agree(u32 ea)
 {
     u32 room_a = 0xA5A5A5A5u, room_b = 0xA5A5A5A5u;
-    const u32 a = gcm_ea2io_range(ea, &room_a);
+    const u32 a = gcm_io_view_lookup(ea, &room_a);
     const u32 b = full_scan(ea, &room_b);
     if (a != b || room_a != room_b) {
         fprintf(stderr, "FAIL ea 0x%08X: bounded io 0x%08X room 0x%X, full io 0x%08X room 0x%X\n",
@@ -47,10 +45,10 @@ static void agree(u32 ea)
     g_checks++;
 }
 
-static void below_mark(void)
+static void check_view_size(void)
 {
-    for (int i = 0; i < CELL_GCM_MAX_IO_MAPPINGS; i++)
-        if (s_io_mappings[i].active) assert(i < s_io_mapping_hw);
+    const GcmIoView* view = gcm_io_view();
+    assert(view && view->n == (u32)s_io_mapping_count);
 }
 
 static u32 g_rng = 0x2545F491u;
@@ -64,7 +62,7 @@ static void probe_all(void)
         agree(ea); agree(ea + 0xFFFFu);
     }
     agree(0); agree(0xFFFFFFFFu);
-    below_mark();
+    check_view_size();
 }
 
 int main(void)
@@ -74,21 +72,21 @@ int main(void)
     if (!freopen("/dev/null", "w", stdout)) return 1;
 
     /* An empty table: nothing maps and nothing is visited. */
-    assert(s_io_mapping_hw == 0);
-    assert(gcm_ea2io_range(EA0, NULL) == 0xFFFFFFFFu);
+    check_view_size();
+    assert(gcm_io_view_lookup(EA0, NULL) == 0xFFFFFFFFu);
 
     /* First match in slot order: two overlapping ranges, the earlier slot
      * wins; unmapping it hands the address to the later one; a new mapping
      * that lands in the hole wins again. */
     cellGcm_syscall_iomap(EA0, 0x00100000u, 0x200000u);            /* slot 0 */
     cellGcm_syscall_iomap(EA0 + 0x100000u, 0x00800000u, 0x200000u); /* slot 1 */
-    assert(gcm_ea2io_range(EA0 + 0x180000u, NULL) == 0x00280000u);
+    assert(gcm_io_view_lookup(EA0 + 0x180000u, NULL) == 0x00280000u);
     assert(cellGcmUnmapEaIoAddress(EA0) == CELL_OK);
-    assert(gcm_ea2io_range(EA0 + 0x180000u, NULL) == 0x00880000u);
+    assert(gcm_io_view_lookup(EA0 + 0x180000u, NULL) == 0x00880000u);
     cellGcm_syscall_iomap(EA0 + 0x100000u, 0x00C00000u, 0x100000u); /* slot 0 again */
     assert(s_io_mappings[0].active && s_io_mappings[0].io == 0x00C00000u);
-    assert(gcm_ea2io_range(EA0 + 0x180000u, NULL) == 0x00C80000u);
-    assert(s_io_mapping_hw == 2);
+    assert(gcm_io_view_lookup(EA0 + 0x180000u, NULL) == 0x00C80000u);
+    assert(gcm_io_view()->n == 2);
     probe_all();
 
     /* Random maps and unmaps over a small window, so ranges overlap and the
@@ -108,15 +106,15 @@ int main(void)
         if (step % 50 == 0) probe_all();
     }
     probe_all();
-    assert(s_io_mapping_hw <= 48 + 1);
+    assert(gcm_io_view()->n <= 48);
 
-    /* Terminating clears the mark with the table. */
-    assert(s_io_mapping_hw > 2);
+    /* Terminating invalidates the last populated view. */
+    assert(gcm_io_view()->n > 2);
     cellGcmTerminate();
-    assert(s_io_mapping_hw == 0 && s_io_mapping_count == 0);
+    assert(gcm_io_view()->n == 0 && s_io_mapping_count == 0);
     probe_all();
 
-    fprintf(stderr, "PASS: bounded EA->IO lookup matched the full-table walk in %d probes\n",
+    fprintf(stderr, "PASS: compact EA->IO lookup matched the full-table walk in %d probes\n",
             g_checks);
     return 0;
 }

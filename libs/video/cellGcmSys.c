@@ -522,7 +522,6 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
     memset(s_labels, 0, sizeof(s_labels));
     memset(s_io_address_table, 0xFF, sizeof(s_io_address_table));
     memset(s_ea_address_table, 0xFF, sizeof(s_ea_address_table));
-    s_offset_tables_published = 0;
 
     /*
      * Populate a plausible configuration.
@@ -1559,19 +1558,26 @@ static const GcmIoView* gcm_io_view(void)
     return fresh;
 }
 
+/* Match the mapping list in slot order, including overlapping mappings. */
+static inline u32 gcm_io_view_lookup(u32 ea, u32* room)
+{
+    const GcmIoView* view = gcm_io_view();
+    if (!view || ea < view->lo || ea >= view->hi) return 0xFFFFFFFFu;
+    for (u32 i = 0; i < view->n; i++) {
+        const u32 offset = ea - view->m[i].ea;
+        if (ea >= view->m[i].ea && offset < view->m[i].size) {
+            if (room) *room = view->m[i].size - offset;
+            return view->m[i].io + offset;
+        }
+    }
+    return 0xFFFFFFFFu;
+}
+
 void gcm_note_spu_put(u32 ea, u32 size)
 {
     if (!size || size > 0x40000u) return;
-    const GcmIoView* view = gcm_io_view();
-    if (!view || ea < view->lo || ea >= view->hi) return;   /* not in RSX-visible memory */
-    /* Same first-match order as gcm_ea2io_range over the slots. */
-    u32 io = 0xFFFFFFFFu, room = 0;
-    for (u32 i = 0; i < view->n; i++)
-        if (ea >= view->m[i].ea && ea < view->m[i].ea + view->m[i].size) {
-            room = view->m[i].ea + view->m[i].size - ea;
-            io = view->m[i].io + (ea - view->m[i].ea);
-            break;
-        }
+    u32 room = 0;
+    const u32 io = gcm_io_view_lookup(ea, &room);
     if (io == 0xFFFFFFFFu || size > room) return;   /* not in RSX-visible memory */
 
     /* Coalesce with the previous block when an SPU emits one buffer in several
@@ -3839,7 +3845,6 @@ void cellGcmTerminate(void)
     memset(s_labels, 0, sizeof(s_labels));
     memset(s_io_address_table, 0xFF, sizeof(s_io_address_table));
     memset(s_ea_address_table, 0xFF, sizeof(s_ea_address_table));
-    s_offset_tables_published = 0;
 
     s_flip_handler     = NULL;
     s_vblank_handler   = NULL;
