@@ -602,7 +602,14 @@ static spu_ts_ls_slot* ts_ls_get(uint32_t taskset_ea, uint32_t taskid)
  * Taskset layout: bitsets of 16 bytes at +0x10 ready, +0x20 pending,
  * +0x30 enabled (task 0 = MSB of byte 0); task_info[t] at +0x80 + 0x30*t with
  * the ELF EA at +0x14 and the context save EA at +0x1C. */
-#define TS_TRACK 8
+#define TS_TRACK 32
+static struct {
+    uint32_t ea;
+    uint32_t published_ea;
+    int version2;
+    unsigned creating_tasks;
+} s_tasksets[TS_TRACK];
+static unsigned s_taskset_limit;
 static struct { uint32_t ea; uint8_t running[16]; } s_ts_run[TS_TRACK];
 static volatile LONG s_ts_lock;
 static _Thread_local int s_ts_held;   /* this thread holds s_ts_lock */
@@ -638,21 +645,114 @@ void spu_taskset_mark_running(uint32_t taskset_ea, uint32_t t)
      * it when a task exits; nothing here did, so a task that joins its workers
      * (Havok's master SPU task does) retried forever and the PPU waited on it.
      * Only Taskset2s have the array -- a v1 taskset ends at 0x1900. */
-static uint32_t s_ts2[16]; static int s_n_ts2;
-void spu_taskset2_register(uint32_t ea)
+/* Mutations and scheduler handoff use ts_lock. The frequent SPU notification
+ * path first checks published addresses without taking the lock. */
+static int taskset_slot(uint32_t ea)
 {
-    for (int i = 0; i < s_n_ts2; i++) if (s_ts2[i] == ea) return;
-    if (s_n_ts2 < 16) s_ts2[s_n_ts2++] = ea;
+    if (!ea) return -1;
+    for (unsigned i = 0; i < s_taskset_limit; ++i)
+        if (s_tasksets[i].ea == ea) return (int)i;
+    return -1;
 }
-static int spu_taskset_is_v2(uint32_t ea)
+
+int spu_taskset_reserve(uint32_t ea)
 {
-    for (int i = 0; i < s_n_ts2; i++) if (s_ts2[i] == ea) return 1;
-    return 0;
+    if (!ea) return 0;
+    ts_lock();
+    if (taskset_slot(ea) >= 0) { ts_unlock(); return 0; }
+    for (unsigned i = 0; i < TS_TRACK; ++i) {
+        if (s_tasksets[i].ea) continue;
+        s_tasksets[i].ea = ea;
+        if (i == s_taskset_limit)
+            __atomic_store_n(&s_taskset_limit, i + 1, __ATOMIC_RELEASE);
+        ts_unlock();
+        return 1;
+    }
+    ts_unlock();
+    return -1;
 }
-void spu_taskset2_set_exit(uint32_t taskset_ea, uint32_t task, int exited, uint32_t code)
+
+void spu_taskset_publish(uint32_t ea, int version2)
+{
+    ts_lock();
+    const int slot = taskset_slot(ea);
+    if (slot >= 0) {
+        s_tasksets[slot].version2 = version2;
+        __atomic_store_n(&s_tasksets[slot].published_ea, ea, __ATOMIC_RELEASE);
+    }
+    ts_unlock();
+}
+
+static void taskset_release_locked(int slot)
+{
+    __atomic_store_n(&s_tasksets[slot].published_ea, 0, __ATOMIC_RELEASE);
+    s_tasksets[slot].ea = 0;
+    s_tasksets[slot].version2 = 0;
+    unsigned limit = s_taskset_limit;
+    while (limit && !s_tasksets[limit - 1].ea) --limit;
+    __atomic_store_n(&s_taskset_limit, limit, __ATOMIC_RELEASE);
+}
+
+void spu_taskset_cancel(uint32_t ea)
+{
+    ts_lock();
+    const int slot = taskset_slot(ea);
+    if (slot >= 0 && !s_tasksets[slot].published_ea)
+        taskset_release_locked(slot);
+    ts_unlock();
+}
+
+int spu_taskset_begin_create(uint32_t ea)
+{
+    ts_lock();
+    const int slot = taskset_slot(ea);
+    const int live = slot >= 0 && s_tasksets[slot].published_ea != 0;
+    if (live) ++s_tasksets[slot].creating_tasks;
+    ts_unlock();
+    return live;
+}
+
+void spu_taskset_end_create(uint32_t ea)
+{
+    ts_lock();
+    const int slot = taskset_slot(ea);
+    if (slot >= 0 && s_tasksets[slot].creating_tasks) --s_tasksets[slot].creating_tasks;
+    ts_unlock();
+}
+
+int spu_taskset_unregister(uint32_t ea, uint32_t event_flags[2])
+{
+    ts_lock();
+    const int slot = taskset_slot(ea);
+    if (slot >= 0 && (!s_tasksets[slot].published_ea || s_tasksets[slot].creating_tasks)) {
+        ts_unlock();
+        return 0;
+    }
+    for (unsigned i = 0; i < TS_TRACK; ++i) {
+        if (s_ts_run[i].ea != ea) continue;
+        for (unsigned byte = 0; byte < sizeof(s_ts_run[i].running); ++byte) {
+            if (s_ts_run[i].running[byte]) { ts_unlock(); return 0; }
+        }
+        s_ts_run[i].ea = 0;
+        break;
+    }
+    if (slot >= 0) {
+        if (event_flags && s_tasksets[slot].version2) {
+            extern uint8_t* vm_base;
+            event_flags[0] = rd_be32(vm_base + ea + 0x1898);
+            event_flags[1] = rd_be32(vm_base + ea + 0x189C);
+        }
+        taskset_release_locked(slot);
+    }
+    ts_unlock();
+    return 1;
+}
+
+static void taskset2_set_exit_locked(uint32_t taskset_ea, uint32_t task, int exited, uint32_t code)
 {
     extern uint8_t* vm_base;
-    if (task >= 128 || !spu_taskset_is_v2(taskset_ea)) return;
+    const int slot = taskset_slot(taskset_ea);
+    if (task >= 128 || slot < 0 || !s_tasksets[slot].version2) return;
     extern void spu_lockline_lock(void); extern void spu_lockline_unlock(void);
     extern void spu_coh_notify_write(uint32_t);
     const uint32_t ea = taskset_ea + 0x1980 + 16u * task;
@@ -667,16 +767,33 @@ void spu_taskset2_set_exit(uint32_t taskset_ea, uint32_t task, int exited, uint3
     spu_lockline_unlock();
 }
 
+void spu_taskset2_set_exit(uint32_t taskset_ea, uint32_t task, int exited, uint32_t code)
+{
+    ts_lock();
+    taskset2_set_exit_locked(taskset_ea, task, exited, code);
+    ts_unlock();
+}
+
+void spu_taskset_clear_running(uint32_t taskset_ea, uint32_t task)
+{
+    spu_taskset_mark(taskset_ea, task, 0);
+}
+
 static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)
 {
     extern uint8_t* vm_base;
     extern uint32_t g_ydkj_real_taskset_ea, g_ydkj_real_taskid;
     extern void spu_lockline_lock(void); extern void spu_lockline_unlock(void);
     extern void spu_coh_notify_write(uint32_t);
-    ts_lock(); s_ts_held = 1;
+    ts_lock();
+    if (done_task == UINT32_MAX) {
+        const int slot = taskset_slot(taskset_ea);
+        if (slot < 0 || !s_tasksets[slot].published_ea) { ts_unlock(); return; }
+    }
+    s_ts_held = 1;
     uint8_t* ts = vm_base + taskset_ea;
     uint8_t* run = ts_running(taskset_ea);
-    if (done_task < 128) spu_taskset2_set_exit(taskset_ea, done_task, 1, 0);
+    if (done_task < 128) taskset2_set_exit_locked(taskset_ea, done_task, 1, 0);
     /* The ready/pending/enabled bitsets share the taskset's first line with the
      * SPU task library (GETLLAR/PUTLLC) and with cellSpursCreateTask, which
      * update them under the lock-line lock. Update them under the same lock,
@@ -721,7 +838,8 @@ static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)
         if(async_log_message(0,64))fprintf(stderr, "[taskset] start task %u of taskset 0x%08X elf=0x%08X "
                         "(after task %u exited)\n", start_t[i], taskset_ea, start_elf[i], done_task);
         g_ydkj_real_taskset_ea = taskset_ea; g_ydkj_real_taskid = start_t[i];
-        spu_workload_dispatch_async(vm_base + start_elf[i], (uint32_t)start_sz[i], start_ctx[i]);
+        if (!spu_workload_dispatch_async(vm_base + start_elf[i], (uint32_t)start_sz[i], start_ctx[i]))
+            run[start_t[i] / 8] &= (uint8_t)~(0x80u >> (start_t[i] & 7));
     }
     s_ts_held = 0; ts_unlock();
 }
@@ -770,6 +888,7 @@ static void spu_async_run(spu_async_job* j)
         if (!loaded)
             fprintf(stderr, "[spu_workload] async image=%d ELF LOAD FAILED\n",
                     j->image_id), fflush(stderr);
+        if (!loaded) spu_taskset_clear_running(j->taskset_ea, j->taskid);
         if (loaded) {
             /* YDKJ_CRI_POLICY (cri build experiment): the cri SPU task
              * (image 22) calls the SPURS task-API via a jump table at LS 0x2700
@@ -811,6 +930,7 @@ static void spu_async_run(spu_async_job* j)
                                                      j->args_ea, 23, 1, j->have_r3 ? j->r3 : 0, 0);
                 fprintf(stderr, "[cri] taskset policy RETURNED rc=%d\n", prc);
                 fflush(stderr);
+                spu_taskset_clear_running(j->taskset_ea, j->taskid);
                 free(ls); free(j); return;
             }
             /* YDKJ HLE cri-task path (image 22, cri_mpvps3spurs.elf): the real
@@ -1089,6 +1209,7 @@ static void spu_async_run(spu_async_job* j)
         pthread_mutex_unlock(&ts_slot->lock);
 #endif
     }
+    if (!ls) spu_taskset_clear_running(j->taskset_ea, j->taskid);
     free(j);
 }
 
@@ -1424,28 +1545,17 @@ void spu_taskset_signal_task(uint32_t taskset_ea, uint32_t taskId)
  * line holding a parked taskset's signalled bitset is committed; a commit
  * that did not signal them only costs a spurious wake, which the wait loop
  * re-checks. */
-#define SPU_TASKSETS_MAX 32
-static volatile uint32_t s_tasksets[SPU_TASKSETS_MAX];
-static volatile int s_n_tasksets;
-
-void spu_taskset_register(uint32_t ea)
-{
-    const int n = __atomic_load_n(&s_n_tasksets, __ATOMIC_ACQUIRE);
-    for (int i = 0; i < n; i++) if (s_tasksets[i] == ea) return;
-    if (n < SPU_TASKSETS_MAX) {
-        s_tasksets[n] = ea;
-        __atomic_store_n(&s_n_tasksets, n + 1, __ATOMIC_RELEASE);
-    }
-}
-
 void spu_taskset_line_committed(uint32_t line)
 {
     /* A commit to a taskset's first line (its bitsets) may have created a
      * task: start whatever is enabled, ready or pending, and not running. */
     {
-        const int n = __atomic_load_n(&s_n_tasksets, __ATOMIC_ACQUIRE);
-        for (int i = 0; i < n; i++)
-            if (s_tasksets[i] == line) { spu_taskset_start_pending(line); break; }
+        const unsigned n = __atomic_load_n(&s_taskset_limit, __ATOMIC_ACQUIRE);
+        for (unsigned i = 0; line && i < n; ++i)
+            if (__atomic_load_n(&s_tasksets[i].published_ea, __ATOMIC_ACQUIRE) == line) {
+                spu_taskset_start_pending(line);
+                break;
+            }
     }
     for (int i = 0; i < SPU_PARKED_MAX; i++) {
         const uint64_t k = s_parked[i];

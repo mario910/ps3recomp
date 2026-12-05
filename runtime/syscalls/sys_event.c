@@ -1408,8 +1408,11 @@ int64_t sys_event_flag_create(ppu_context* ctx)
 
 int64_t sys_event_flag_destroy(ppu_context* ctx)
 {
-    uint32_t flag_id = LV2_ARG_U32(ctx, 0);
+    return sys_event_flag_destroy_host(LV2_ARG_U32(ctx, 0));
+}
 
+int64_t sys_event_flag_destroy_host(uint32_t flag_id)
+{
     if (flag_id == 0 || flag_id > SYS_EVENT_FLAG_MAX)
         return (int64_t)(int32_t)CELL_ESRCH;
 

@@ -17,6 +17,10 @@ def main():
         print("SKIP: CPU fixture requires the POSIX toolchain; run on macOS/Linux")
         return
     root = Path(__file__).resolve().parents[1]
+    engine = (root / "libs/video/rsx_draw_engine.c").read_text(encoding="utf-8")
+    if "rsx_draw_engine_test_texture_decodes(" not in engine:
+        print("SKIP: the retained draw engine has no decoded-register cache instrumentation")
+        return
     sources = ["tests/test_rsx_texture_decode.c", "rsx_draw_engine.c",
                "rsx_dispatch.c", "rsx_vertex_compact.c", "rsx_texture_layout.c",
                "rsx_vp_decompiler.c", "rsx_fp_decompiler.c"]

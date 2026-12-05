@@ -247,6 +247,7 @@ s32 cellSpursGetWorkloadFlag(u64 spurs_ea, u64 flag_pp);
 s32 _cellSpursWorkloadFlagReceiver(u64 spurs_ea, u32 wid, u32 is_set);
 s32 _cellSpursTasksetAttribute2Initialize(u64 attr_ea, u32 revision);
 s32 cellSpursDestroyTaskset(CellSpursTaskset* taskset);
+s32 cellSpursDestroyTaskset2(CellSpursTaskset* taskset);
 s32 cellSpursShutdownTaskset(CellSpursTaskset* taskset);
 s32 cellSpursJoinTaskset(CellSpursTaskset* taskset);
 

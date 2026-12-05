@@ -10,6 +10,13 @@
 
 extern uint8_t* vm_base;
 
+int64_t ps3_host_guest_counter(void)
+{
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return now.QuadPart;
+}
+
 int64_t lv2_usec_deadline(uint64_t usec)
 {
     LARGE_INTEGER now;

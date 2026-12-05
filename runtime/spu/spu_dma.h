@@ -1094,6 +1094,9 @@ static inline void mfc_repeat_check(spu_context* spu, uint64_t ea, uint32_t lsa)
     { static SPU_THREAD_LOCAL uint32_t s_last_ea, s_last_lsa, s_rep, s_serial;
       static SPU_THREAD_LOCAL unsigned long long s_since;
       static uint32_t s_limit = 0; static unsigned long long s_secs; static int s_across;
+      static unsigned long s_log_limit;
+      static SPU_THREAD_LOCAL unsigned long s_logged_episodes;
+      static SPU_THREAD_LOCAL uint32_t s_log_pc, s_log_size;
       extern unsigned long long ps3_ms_now(void);
       extern SPU_THREAD_LOCAL unsigned g_spu_run_serial;
       if (!s_limit) { const char* e = getenv("SPU_DMA_REPEAT_LIMIT");
@@ -1101,11 +1104,16 @@ static inline void mfc_repeat_check(spu_context* spu, uint64_t ea, uint32_t lsa)
                       e = getenv("SPU_DMA_REPEAT_SECS");
                       s_secs = e ? strtoull(e, 0, 0) : 30u;
                       e = getenv("SPU_DMA_REPEAT_ACROSS_RUNS");
-                      s_across = e && e[0] == '1'; }
+                      s_across = e && e[0] == '1';
+                      e = getenv("SPU_DMA_REPEAT_LOG");
+                      s_log_limit = e ? strtoul(e, 0, 0) : 0; }
       if (!s_across && s_serial != g_spu_run_serial) {
           s_serial = g_spu_run_serial; s_last_ea = s_last_lsa = 0xFFFFFFFFu; s_rep = 0; s_since = 0; }
       if ((uint32_t)ea == s_last_ea && lsa == s_last_lsa) {
-          if (++s_rep >= s_limit && !s_since) s_since = ps3_ms_now();
+          if (++s_rep >= s_limit && !s_since) {
+              s_since = ps3_ms_now();
+              if (s_log_limit) { s_log_pc = (uint32_t)spu->pc; s_log_size = spu->mfc_size; }
+          }
           if (s_rep >= s_limit && ps3_ms_now() - s_since >= s_secs * 1000u) {
               s_rep = 0; s_since = 0;   /* re-arm: the chain may run this job again */
               extern void spu_halt(spu_context*);
@@ -1124,7 +1132,17 @@ static inline void mfc_repeat_check(spu_context* spu, uint64_t ea, uint32_t lsa)
                           (uint32_t)ea, lsa);
               Sleep(1);
           }
-      } else { s_last_ea = (uint32_t)ea; s_last_lsa = lsa; s_rep = 0; s_since = 0; } }
+      } else {
+          if (s_since && s_logged_episodes < s_log_limit) {
+              ++s_logged_episodes;
+              fprintf(stderr, "[dma-repeat] spu=%u img=%d pc=0x%05X ea=0x%08X "
+                      "lsa=0x%05X size=%u repeats=%u us=%llu\n",
+                      spu->spu_id & 7u, spu->image_id, s_log_pc & SPU_LS_MASK,
+                      s_last_ea, s_last_lsa, s_log_size, s_rep,
+                      (ps3_ms_now() - s_since) * 1000ull);
+          }
+          s_last_ea = (uint32_t)ea; s_last_lsa = lsa; s_rep = 0; s_since = 0;
+      } }
 }
 
 /* ---------------------------------------------------------------------------

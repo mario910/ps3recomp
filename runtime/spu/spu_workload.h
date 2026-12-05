@@ -165,6 +165,17 @@ int spu_workload_dispatch(const uint8_t* image, uint32_t image_size,
 int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
                                 uint32_t args_ea);
 
+/* Reserve returns 1 for a new slot, 0 for a duplicate and -1 when full.
+ * Publish after guest initialization. Unregister returns 0 while a task is live. */
+int spu_taskset_reserve(uint32_t ea);
+void spu_taskset_publish(uint32_t ea, int version2);
+void spu_taskset_cancel(uint32_t ea);
+int spu_taskset_begin_create(uint32_t ea);
+void spu_taskset_end_create(uint32_t ea);
+/* On success, returns any Taskset2 event flag IDs for the caller to destroy. */
+int spu_taskset_unregister(uint32_t ea, uint32_t event_flags[2]);
+void spu_taskset_clear_running(uint32_t ea, uint32_t task);
+
 /* Number of currently registered lifted SPU binaries (diagnostics/tests). */
 unsigned spu_workload_count(void);
 

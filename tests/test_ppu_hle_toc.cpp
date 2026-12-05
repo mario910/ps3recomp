@@ -13,7 +13,9 @@ uint8_t* vm_base;
 uint32_t ppu_vm_size=0x10000;
 void ps3_hle_register(uint32_t,const char*,void*);
 void ps3_hle_register_ctx(uint32_t,const char*,void(*)(ppu_context*));
-extern const char* g_hle_inflight[64];
+const char* ps3_hle_inflight_name(unsigned thread);
+int32_t cellSpursEventFlagTryWait(void*, uint16_t*, uint32_t) { std::abort(); }
+int spurs_event_flag_busy_probe(uint32_t, uint16_t) { std::abort(); }
 void ps3_hle_call(uint32_t,ppu_context*);
 uint32_t prx_resolve_export(uint32_t) { return 0; }
 void ps3_indirect_call(ppu_context*) { std::abort(); }
@@ -74,7 +76,7 @@ int main() {
             std::memcpy(before.data()+0x8028,memory+0x8028,8);
             const bool unchanged=std::memcmp(before.data(),memory,sizeof memory)==0;
             const bool dispatch=calls-start==(mode==3?0u:1u);
-            const bool inflight=g_hle_inflight[1]==nullptr;
+            const bool inflight=ps3_hle_inflight_name(1)==nullptr;
             const bool ok=live&&spill&&regs&&err&&unchanged&&dispatch&&inflight;
             ++cases;if(!ok)++failures;
             std::printf("mode=%u slot=%016llx live=%d spill=%d regs=%d errno=%d "

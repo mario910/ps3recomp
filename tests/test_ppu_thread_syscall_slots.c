@@ -133,6 +133,13 @@ static int used_slots(void)
     return n;
 }
 
+LONG SetThreadDescription(HANDLE thread, PCWSTR description)
+{
+    (void)thread;
+    (void)description;
+    return 0;
+}
+
 int main(void)
 {
     vm_base = calloc(1, 0x10000); assert(vm_base);

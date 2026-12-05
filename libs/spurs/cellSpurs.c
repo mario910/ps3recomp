@@ -1069,9 +1069,12 @@ static int spurs_guest_range_valid(u32 ea, u32 bytes)
  * Taskset
  * =====================================================================*/
 
+extern int64_t sys_event_flag_create_host(uint32_t id_out, uint64_t init_pattern);
+extern int64_t sys_event_flag_destroy_host(uint32_t flag_id);
+
 static s32 spurs_create_taskset(CellSpurs* spurs, CellSpursTaskset* taskset,
                                 u64 args, const u8* priority, u32 maxContention,
-                                u32 taskset_size)
+                                u32 taskset_size, int version2)
 {
     (void)args; (void)priority; (void)maxContention;
 
@@ -1096,6 +1099,9 @@ static s32 spurs_create_taskset(CellSpurs* spurs, CellSpursTaskset* taskset,
 
     if (!spurs_guest_range_valid(taskset_ea, taskset_size))
         return (s32)0x8041090Du; /* host backing safety, before writes */
+    const int reserved = spu_taskset_reserve(taskset_ea);
+    if (reserved <= 0)
+        return reserved == 0 ? CELL_SPURS_TASK_ERROR_STAT : CELL_SPURS_TASK_ERROR_AGAIN;
     taskset = GUEST_PTR(taskset, CellSpursTaskset*);
     memset(taskset, 0, taskset_size);
 
@@ -1107,10 +1113,17 @@ static s32 spurs_create_taskset(CellSpurs* spurs, CellSpursTaskset* taskset,
     g_ydkj_real_taskset_ea = taskset_ea;
 
     g_ydkj_real_spurs_ea = spurs_ea;   /* capture for the taskset-policy handoff (LS[0x1C0]) */
-    /* Known to the runtime from now on, so tasks an SPU creates in it start
-     * (spu_taskset_line_committed). */
-    extern void spu_taskset_register(uint32_t ea);
-    spu_taskset_register(taskset_ea);
+    if (version2) {
+        /* The SPU task library requires two lv2 event flags for Taskset2. */
+        if (sys_event_flag_create_host(taskset_ea + CSTS_EVENT_FLAG_ID1, 0) != CELL_OK ||
+            sys_event_flag_create_host(taskset_ea + CSTS_EVENT_FLAG_ID2, 0) != CELL_OK) {
+            const u32 flag = vm_read32(taskset_ea + CSTS_EVENT_FLAG_ID1);
+            if (flag) sys_event_flag_destroy_host(flag);
+            spu_taskset_cancel(taskset_ea);
+            return CELL_SPURS_TASK_ERROR_AGAIN;
+        }
+    }
+    spu_taskset_publish(taskset_ea, version2);
     printf("[cellSpurs] CreateTaskset() ea=0x%08X spurs=0x%08X (real BE layout)\n", taskset_ea, spurs_ea);
     return CELL_OK;
 }
@@ -1119,7 +1132,7 @@ s32 cellSpursCreateTaskset(CellSpurs* spurs, CellSpursTaskset* taskset,
                            u64 args, const u8* priority, u32 maxContention)
 {
     return spurs_create_taskset(spurs, taskset, args, priority, maxContention,
-                                CSTS_STRUCT_END);
+                                CSTS_STRUCT_END, 0);
 }
 
 s32 cellSpursCreateTasksetWithAttribute(CellSpurs* spurs,
@@ -1133,7 +1146,7 @@ s32 cellSpursCreateTasksetWithAttribute(CellSpurs* spurs,
     const CellSpursTasksetAttribute* attr_h = GUEST_PTR(attr, const CellSpursTasksetAttribute*);
     u32 size = attr_h->tasksetSize;
     if (size != 0x1900u && size != 0x2900u) return (s32)0x80410902u;
-    return spurs_create_taskset(spurs, taskset, attr_h->args, NULL, 0, size);
+    return spurs_create_taskset(spurs, taskset, attr_h->args, NULL, 0, size, 0);
 }
 
 /* CellSpursTasksetAttribute2 (128 bytes, big-endian in guest memory):
@@ -1173,33 +1186,28 @@ s32 cellSpursCreateTaskset2(CellSpurs* spurs, CellSpursTaskset* taskset, u64 att
         if (vm_read32((u32)attr_ea + TS2ATTR_NAME_BUF) & 0xFu) return CELL_SPURS_TASK_ERROR_ALIGN;
     }
     if (((u32)(uintptr_t)taskset) & 0x7Fu) return CELL_SPURS_TASK_ERROR_ALIGN;
-    s32 rc = spurs_create_taskset(spurs, taskset, args, NULL, maxContention, SPURS_TASKSET2_SIZE);
-    if (rc == CELL_OK) {
-        u32 ts_ea = (u32)(uintptr_t)taskset;
-        /* Only a Taskset2 has the task exit-code array (+0x1980) that the SPU
-         * side of cellSpursJoinTask2 reads; the runtime fills it on task exit
-         * for the tasksets registered here. */
-        extern void spu_taskset2_register(uint32_t ea);
-        spu_taskset2_register(ts_ea);
-        /* A Taskset2 also carries two lv2 event flags (ids at +0x1898 and
-         * +0x189C), and the SPU task library refuses to create a task in a
-         * taskset whose flags are 0 (CELL_SPURS_TASK_ERROR_PERM). God of War:
-         * Ascension's tasks start their next phase that way, from the SPU. */
-        extern int64_t sys_event_flag_create_host(uint32_t id_out, uint64_t init_pattern);
-        sys_event_flag_create_host(ts_ea + CSTS_EVENT_FLAG_ID1, 0);
-        sys_event_flag_create_host(ts_ea + CSTS_EVENT_FLAG_ID2, 0);
-    }
-    return rc;
+    return spurs_create_taskset(spurs, taskset, args, NULL, maxContention,
+                                SPURS_TASKSET2_SIZE, 1);
 }
 
 s32 cellSpursDestroyTaskset(CellSpursTaskset* taskset)
 {
-    taskset = GUEST_PTR(taskset, CellSpursTaskset*);
-    if (!taskset)
+    const u32 ea = (u32)(uintptr_t)taskset;
+    if (!ea)
         return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+    uint32_t flags[2] = {0, 0};
+    if (!spu_taskset_unregister(ea, flags))
+        return CELL_SPURS_TASK_ERROR_BUSY;
+    for (unsigned i = 0; i < 2; ++i)
+        if (flags[i]) sys_event_flag_destroy_host(flags[i]);
 
     printf("[cellSpurs] DestroyTaskset()\n");
     return CELL_OK;
+}
+
+s32 cellSpursDestroyTaskset2(CellSpursTaskset* taskset)
+{
+    return cellSpursDestroyTaskset(taskset);
 }
 
 s32 cellSpursShutdownTaskset(CellSpursTaskset* taskset)
@@ -1283,7 +1291,7 @@ s32 cellSpursCreateTask(CellSpursTaskset* taskset, CellSpursTaskId* taskId,
         return CELL_SPURS_TASK_ERROR_NULL_POINTER;
     }
 
-    if (!g_ydkj_real_taskset_ea) { /* real-BE init flag (native ->initialized clobbered by BE layout) */
+    if (!spu_taskset_begin_create(taskset_ea)) {
         fprintf(stderr, "[cellSpurs] CreateTask REJECT no-init (taskset=0x%08X elf=0x%08X)\n",
                 taskset_ea, elf_ea);
         return CELL_SPURS_TASK_ERROR_STAT;
@@ -1412,16 +1420,20 @@ s32 cellSpursCreateTask(CellSpursTaskset* taskset, CellSpursTaskId* taskId,
                  * as the guest EA (the SPU job's DMA uses guest EAs / r3). */
                 const uint8_t* host_elf = GUEST_PTR(elf, const uint8_t*);
                 size_t sz = spu_elf_image_size(host_elf, 2u * 1024 * 1024);
-                if (sz)
-                    /* Async: SPURS tasks are persistent workers — running them
-                     * inline would block this PPU thread forever (deadlock). */
-                    spu_workload_dispatch_async(host_elf, (uint32_t)sz,
-                                                (uint32_t)(uintptr_t)context);
+                /* Persistent workers must run asynchronously. Preserve the guest
+                 * descriptor on a dispatch miss, but release the host running bit. */
+                if (!sz || !spu_workload_dispatch_async(host_elf, (uint32_t)sz,
+                                                        (uint32_t)(uintptr_t)context))
+                    spu_taskset_clear_running(taskset_ea, i);
+            } else {
+                spu_taskset_clear_running(taskset_ea, i);
             }
+            spu_taskset_end_create(taskset_ea);
             return CELL_OK;
         }
     }
 
+    spu_taskset_end_create(taskset_ea);
     fprintf(stderr, "[cellSpurs] CreateTask: taskset 0x%08X has no free task id (all 128 enabled)\n",
             taskset_ea);
     return CELL_SPURS_TASK_ERROR_NOMEM;

@@ -1018,10 +1018,24 @@ static inline u128 spu_fcmgt(u128 a, u128 b) { return spu_fcmgt_ref(a, b); }
 /* cflts / cfltu: value * 2^(173 - i8), truncated toward zero, saturating to the integer range.
  * csflt / cuflt: integer / 2^(155 - i8) as an extended-range single (truncated). The ISA leaves
  * scales outside 0..127 undefined; these compute the same formula for them. */
+/* Shared by the interpreter and generated code for low-scale conversions. */
+static inline int spu_cfl_unmodelled_lane(u128 a, int i8, int is_unsigned) {
+    i8 &= 0xFF;
+    if (i8 > 14) return -1;
+    for (int i = 0; i < 4; i++) {
+        const uint32_t x = a._u32[i];
+        const int sh = (int)((x >> 23) & 0xFFu) + 23 - i8;
+        if (sh < 264) continue;
+        if (is_unsigned && ((x >> 31) != 0 || sh == 264)) continue;
+        return i;
+    }
+    return -1;
+}
+
 static inline uint32_t spu__cfl_lane(uint32_t x, int scale, int is_unsigned) {
-    uint32_t m; int e;
-    if (!spu__sf_split(x, &m, &e)) return 0;
-    const int sh = e + scale, neg = (x >> 31) != 0;
+    const uint32_t be = (x >> 23) & 0xFFu;
+    const uint32_t m = be ? ((x & 0x7FFFFFu) | 0x800000u) : 0u;
+    const int sh = (int)be - 150 + scale, neg = (x >> 31) != 0;
     if (is_unsigned) {
         if (neg) return 0;
         if (sh >= 9) return 0xFFFFFFFFu;                   /* >= 2^32 */
@@ -1152,7 +1166,7 @@ static inline u128 spu_dfms(u128 a, u128 b, u128 t)  { return spu__dfmx(a, b, t,
 static inline u128 spu_dfnms(u128 a, u128 b, u128 t) { return spu__dfmx(a, b, t, 1, 1); }
 static inline u128 spu_dfnma(u128 a, u128 b, u128 t) { return spu__dfmx(a, b, t, 1, 0); }
 /* fesd: the single in word 2i (IEEE format, section 9.2.1) extended to doubleword i: exact,
- * Inf stays Inf, a NaN becomes the default QNaN, a denormal becomes +0.
+ * Inf stays Inf, a NaN becomes the default QNaN, a denormal becomes signed zero.
  * frds: doubleword i rounded (to nearest) to an IEEE single in word 2i, word 2i+1 = 0; a NaN
  * becomes the single default QNaN 0x7FC00000. */
 static inline u128 spu_fesd(u128 a) { u128 r;
@@ -1160,7 +1174,7 @@ static inline u128 spu_fesd(u128 a) { u128 r;
         const uint32_t w = a._u32[2*i], be = (w >> 23) & 0xFFu, f = w & 0x7FFFFFu;
         const uint64_t sign = (uint64_t)(w >> 31) << 63;
         uint64_t u;
-        if (be == 0)        u = f ? 0 : sign;
+        if (be == 0)        u = sign;
         else if (be == 255) u = f ? 0x7FF8000000000000ull : (sign | 0x7FF0000000000000ull);
         else                u = sign | ((uint64_t)(be - 127 + 1023) << 52) | ((uint64_t)f << 29);
         spu__dw_put(&r, i, u);

@@ -27,10 +27,6 @@ static int spu_workload_dispatch_async(const uint8_t* image, uint32_t size, uint
     dispatches++; dispatched_image = image; dispatched_size = size;
     dispatched_context = context; return 1;
 }
-/* Taskset2 exit-code slot: these tasksets are not registered as Taskset2,
- * where production returns without touching memory. */
-static void spu_taskset2_set_exit(uint32_t taskset_ea, uint32_t task, int exited, uint32_t code)
-{ (void)taskset_ea; (void)task; (void)exited; (void)code; }
 /* A task that exits leaves the set of tasks that work in signal rounds. */
 void spu_taskset_round_drop(uint32_t taskset_ea, uint32_t task)
 { (void)taskset_ea; (void)task; }
@@ -62,9 +58,63 @@ static void setup(uint32_t flags, int pending)
     /* Unrelated TaskInfo metadata must survive address normalization. */
     be32(ts + 0x80, 0x11223344); be32(ts + 0x90, 0xAABBCCDD);
 }
+static void check_registry_lifetime(void)
+{
+    setup(0, 1);
+    CHECK(spu_taskset_reserve(TASKSET) == 1, "taskset reserves a slot");
+    CHECK(spu_taskset_reserve(TASKSET) == 0, "duplicate reservation is refused");
+    CHECK(!spu_taskset_unregister(TASKSET, NULL), "initializing taskset cannot be destroyed");
+    spu_taskset_start_pending(TASKSET);
+    CHECK(dispatches == 0, "unpublished taskset cannot start tasks");
+    spu_taskset_cancel(TASKSET);
+    CHECK(spu_taskset_reserve(TASKSET) == 1, "failed initialization releases its reservation");
+    spu_taskset_publish(TASKSET, 0);
+    CHECK(spu_taskset_begin_create(TASKSET), "published taskset accepts task creation");
+    CHECK(!spu_taskset_unregister(TASKSET, NULL), "in-flight task creation prevents destruction");
+    spu_taskset_end_create(TASKSET);
+    spu_taskset_start_pending(TASKSET);
+    CHECK(dispatches == 1, "published taskset starts a ready task");
+    CHECK(!spu_taskset_unregister(TASKSET, NULL), "live task prevents destruction");
+    spu_taskset_clear_running(TASKSET, 0);
+    CHECK(spu_taskset_unregister(TASKSET, NULL), "idle taskset releases its slot");
+    spu_taskset_start_pending(TASKSET);
+    CHECK(dispatches == 1, "destroyed taskset ignores new notifications");
+
+    for (unsigned i = 0; i < 64; ++i) {
+        const uint32_t ea = TASKSET + i * 0x3000u;
+        CHECK(spu_taskset_reserve(ea) == 1, "historical taskset addresses do not exhaust the table");
+        spu_taskset_publish(ea, 1);
+        spu_taskset2_set_exit(ea, 0, 1, 0x1234);
+        CHECK(vm_base[ea + 0x198F] == 2, "Taskset2 exits are recorded while live");
+        uint32_t flags[2] = {0, 0};
+        be32(vm_base + ea + 0x1898, 31);
+        be32(vm_base + ea + 0x189C, 32);
+        CHECK(spu_taskset_unregister(ea, flags), "Taskset2 releases its slot");
+        CHECK(flags[0] == 31 && flags[1] == 32, "destroy retrieves both Taskset2 event flags");
+        CHECK(spu_taskset_reserve(ea) == 1, "destroyed address may be reused");
+        spu_taskset_publish(ea, 0);
+        spu_taskset2_set_exit(ea, 0, 0, 0);
+        CHECK(vm_base[ea + 0x198F] == 2, "reused v1 address has no Taskset2 exit array");
+        CHECK(spu_taskset_unregister(ea, NULL), "reused taskset can be destroyed");
+    }
+
+    for (unsigned i = 0; i < TS_TRACK; ++i) {
+        CHECK(spu_taskset_reserve(TASKSET + i * 0x3000u) == 1, "live slots fill the table");
+        spu_taskset_publish(TASKSET + i * 0x3000u, 0);
+    }
+    const uint32_t extra = TASKSET + TS_TRACK * 0x3000u;
+    CHECK(spu_taskset_reserve(extra) == -1, "a full live registry reports exhaustion");
+    CHECK(spu_taskset_unregister(TASKSET, NULL), "one live slot can retire");
+    CHECK(spu_taskset_reserve(extra) == 1, "a retired full-table slot is reusable");
+    spu_taskset_publish(extra, 0);
+    for (unsigned i = 1; i <= TS_TRACK; ++i)
+        CHECK(spu_taskset_unregister(TASKSET + i * 0x3000u, NULL), "remaining slots can retire");
+}
+
 int main(void)
 {
     vm_base = calloc(1, 0x400000); if (!vm_base) return 2;
+    check_registry_lifetime();
     for (uint32_t flags = 0; flags < 8; flags++) for (int pending = 0; pending < 2; pending++) {
         setup(flags, pending); uint8_t before[48];
         memcpy(before, vm_base + TASKSET + 0x80, sizeof(before));

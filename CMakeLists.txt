@@ -672,6 +672,9 @@ if(PS3RECOMP_BUILD_TESTS)
         add_test(NAME spurs_taskset_size
             COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_spurs_taskset_size.py")
+        add_test(NAME spu_taskset_elf_flags
+            COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_spu_taskset_elf_flags.py")
         add_test(NAME spu_sdcrz
             COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_spu_sdcrz.py")
@@ -691,6 +694,9 @@ if(PS3RECOMP_BUILD_TESTS)
     if(NOT WIN32)
         find_package(Python3 3.10 COMPONENTS Interpreter QUIET)
         if(Python3_Interpreter_FOUND)
+            add_test(NAME rsx_immediate_vertices
+                COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_rsx_immediate_vertices.py")
             add_test(NAME spu_interpreter_mpyui
                 COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_spu_interpreter_mpyui.py")

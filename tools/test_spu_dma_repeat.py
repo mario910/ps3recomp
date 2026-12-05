@@ -13,7 +13,7 @@ if os.name == "nt":
 root = Path(__file__).resolve().parents[1]
 spu = root / "runtime/spu"
 common = ["spu_drain.c", "spu_lockstep.c", "spu_coherency.c", "spu_workload.c",
-          "spurs_policy.c", "spurs_job.c", "spu_tsp_weak.c", "spu_vm_pagemap.c",
+          "spurs_policy.c", "spurs_job.c", "spurs_job_pool.c", "spurs_job_ls.c", "spu_tsp_weak.c", "spu_vm_pagemap.c",
           "spurs_policy_blob_weak.c", "spu_interp.c"]
 env = {k: v for k, v in os.environ.items()
        if not k.startswith(("SPU_", "SPURS_", "YDKJ_", "LBP_", "GH3_"))}
@@ -37,11 +37,12 @@ with tempfile.TemporaryDirectory(prefix="spu-dma-repeat-") as tmp:
                     "-I" + str(root / "runtime/platform"),
                     str(spu / "tests/test_spu_dma_repeat.c"),
                     *[str(spu / name) for name in common],
-                    str(root / "runtime/platform/win32_compat.c"), "-lm",
+                    str(root / "runtime/platform/win32_compat.c"),
+                    str(root / "libs/system/host_controls.c"), "-lm",
                     "-o", str(binary)], check=True)
 
     err = run(binary, tmp)
-    halts = [l for l in err.splitlines() if "identical transfers" in l]
+    halts = [l for l in err.splitlines() if "halting the SPU" in l]
     assert len(halts) == 1, err
     assert "img=5" in halts[0] and "ea=0x00020000" in halts[0], halts[0]
     assert "[dma-repeat]" not in err, "repeat log printed while unset"

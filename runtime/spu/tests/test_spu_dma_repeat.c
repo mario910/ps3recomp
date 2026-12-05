@@ -1,7 +1,7 @@
 /* The identical-transfer watchdog in mfc_submit, driven through the real
  * engine with a synthetic GET and a test-owned millisecond clock.
  *
- *   ./fixture         back-off schedule: yield, then sleep, then halt
+ *   ./fixture         back-off schedule: sleep, then halt
  *   ./fixture log     one repeat episode for SPU_DMA_REPEAT_LOG to report
  *
  * tools/test_spu_dma_repeat.py runs both and checks the stderr lines. */
@@ -61,18 +61,9 @@ int main(int argc, char** argv)
     /* Below the limit: plain transfers, no back-off at all. */
     assert(repeats_ms(255) < 250.0);
 
-    /* Inside the first SPU_DMA_REPEAT_BACKOFF_MS (default 2) of the episode
-     * the watchdog yields. With the clock held at the episode start, 1000
-     * repeats past the limit take nowhere near the >= 1000 ms that a 1 ms
-     * sleep per repeat costs. */
-    const double yield_ms = repeats_ms(1000);
-    printf("1000 repeats inside the yield window: %.1f ms\n", yield_ms);
-    assert(yield_ms < 250.0);
-
-    /* Past the window it backs off 1 ms per repeat, as before. */
-    s_fake_ms += 2;
+    /* The retained watchdog sleeps from the first transfer over the limit. */
     const double sleep_ms = repeats_ms(20);
-    printf("20 repeats past the yield window: %.1f ms\n", sleep_ms);
+    printf("20 repeats over the limit: %.1f ms\n", sleep_ms);
     assert(sleep_ms >= 15.0);
 
     /* And after SPU_DMA_REPEAT_SECS (default 30) it halts and re-arms: the
@@ -86,7 +77,7 @@ int main(int argc, char** argv)
     assert(repeats_ms(255) < 250.0);
 
     spu_mfc_release(&spu);
-    puts("PASS: identical-transfer watchdog yields inside the back-off window, sleeps after it, halts after the time limit");
+    puts("PASS: identical-transfer watchdog sleeps after the repeat limit and halts after the time limit");
     return 0;
 }
 
