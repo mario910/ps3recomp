@@ -767,11 +767,30 @@ static VkResult vk_queue_submit(const VkSubmitInfo* si, VkFence fence)
     return r;
 }
 
+static double vk_present_seconds(void)
+{
+    return (double)ps3_ft_now() * 1e-9;
+}
+
+/* Window samples measure successful host present calls. */
+static void vk_fps_report(int final)
+{
+    const double now = vk_present_seconds();
+    if (final ? (!s_vk.fps.guest && !s_vk.fps.displayed) : now - s_vk.fps.epoch < 1.0)
+        return;
+    const MetalFrameRateSample rate = metal_frame_rate_sample(&s_vk.fps, now);
+    fprintf(stderr, "[RSX FPS] display=%.2f guest=%.2f avg_ms=%.2f p95_ms=%.2f max_ms=%.2f age_s=%.2f clock=host_present_call window=%d\n",
+            rate.display_fps, rate.guest_fps, rate.average_ms, rate.p95_ms,
+            rate.worst_ms, rate.age_seconds, s_vk.windowed && s_vk.swapchain ? 1 : 0);
+}
+
 static VkResult vk_queue_present(const VkPresentInfoKHR* pi)
 {
     vk_mutex_lock(&s_vk.queue_mu);
     const VkResult r = pvkQueuePresentKHR(s_vk.queue, pi);
     vk_mutex_unlock(&s_vk.queue_mu);
+    if (s_vk.fps_on && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR))
+        metal_frame_rate_presented(&s_vk.fps, vk_present_seconds());
     return r;
 }
 
@@ -2626,23 +2645,6 @@ static void vk_fsr_release(void)
 }
 #endif
 
-static double vk_present_seconds(void)
-{
-    return (double)ps3_ft_now() * 1e-9;
-}
-
-/* Window samples measure successful host present calls. */
-static void vk_fps_report(int final)
-{
-    const double now = vk_present_seconds();
-    if (final ? (!s_vk.fps.guest && !s_vk.fps.displayed) : now - s_vk.fps.epoch < 1.0)
-        return;
-    const MetalFrameRateSample rate = metal_frame_rate_sample(&s_vk.fps, now);
-    fprintf(stderr, "[RSX FPS] display=%.2f guest=%.2f avg_ms=%.2f p95_ms=%.2f max_ms=%.2f age_s=%.2f clock=host_present_call window=%d\n",
-            rate.display_fps, rate.guest_fps, rate.average_ms, rate.p95_ms,
-            rate.worst_ms, rate.age_seconds, s_vk.windowed && s_vk.swapchain ? 1 : 0);
-}
-
 /* Blit the offscreen target into the next swapchain image and present it. */
 static void vk_present_window(void)
 {
@@ -2788,10 +2790,7 @@ static void vk_present_window(void)
     const uint64_t present_start=vk_perf_now();
     r = vk_queue_present(&pi);
     vk_perf_add(&s_perf.present_ns,present_start);
-    if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
-        __atomic_fetch_add(&s_vk.window_presented, 1, __ATOMIC_RELAXED);
-        if (s_vk.fps_on) metal_frame_rate_presented(&s_vk.fps, vk_present_seconds());
-    }
+    if(r==VK_SUCCESS||r==VK_SUBOPTIMAL_KHR)__atomic_fetch_add(&s_vk.window_presented,1,__ATOMIC_RELAXED);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) vk_swapchain_lost();
     else if (r != VK_SUCCESS) VK_LOG("vkQueuePresentKHR failed (VkResult %d)\n", (int)r);
 }
