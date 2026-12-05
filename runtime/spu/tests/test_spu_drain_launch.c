@@ -6,6 +6,10 @@
 #include "../spu_coherency.h"
 #include "../spu_lockstep.h"
 #include "win32_compat.h"
+#include "../../../tests/ppu_wake_fixture.h"
+#ifdef _WIN32
+volatile long g_ppu_wake_count_dma;
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

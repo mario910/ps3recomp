@@ -63,7 +63,7 @@ with tempfile.TemporaryDirectory(prefix='spu-drain-launch-') as td:
                    *[str(SPU / (unit + '.c')) for unit in UNITS],
                    str(ROOT / 'runtime/platform/win32_compat.c'),
                    str(ROOT / 'libs/system/host_controls.c'),
-                   *([] if os.name == 'nt' else ['-pthread', '-lm']), '-o', str(exe)]
+                   *(['-lSynchronization'] if os.name == 'nt' else ['-pthread', '-lm']), '-o', str(exe)]
         built = subprocess.run(command, capture_output=True, text=True, timeout=60)
         assert built.returncode == 0, built.stdout + built.stderr
         testenv = dict(env)
