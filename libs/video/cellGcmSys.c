@@ -406,6 +406,17 @@ static int s_gcm_syscall_mode = 0;
  * Internal helpers
  * -----------------------------------------------------------------------*/
 
+/* Titles can keep the guest table pointers and translate addresses inline. */
+static int s_offset_tables_published;
+static void gcm_mirror_offset_entry(u32 ea_page, u32 io_page)
+{
+    if (!s_offset_tables_published) return;
+    if (ea_page < GCM_OFFSET_TABLE_PAGES)
+        vm_write16(GCM_OFFSET_TABLE_IO_ADDR + ea_page * 2, s_io_address_table[ea_page]);
+    if (io_page < GCM_OFFSET_TABLE_PAGES)
+        vm_write16(GCM_OFFSET_TABLE_EA_ADDR + io_page * 2, s_ea_address_table[io_page]);
+}
+
 /* Populate the offset table entries for an IO mapping */
 static void populate_offset_table(u32 ea, u32 io, u32 size)
 {
@@ -419,26 +430,28 @@ static void populate_offset_table(u32 ea, u32 io, u32 size)
      * Truncating dropped that page -- and dropped the mapping ENTIRELY for any
      * size below 1MB (pages == 0) -- after which cellGcmResolveOffset finds no
      * IO entry and falls back to VRAM, where the guest never wrote anything. */
-    u32 pages = (size + 0xFFFFFu) >> 20;  /* number of 1MB pages, rounded up */
+    u32 pages = (u32)(((u64)size + 0xFFFFFu) >> 20);
     u32 ea_page = ea >> 20;
     u32 io_page = io >> 20;
 
     for (u32 i = 0; i < pages && (ea_page + i) < 65536 && (io_page + i) < 65536; i++) {
         s_io_address_table[ea_page + i] = (u16)(io_page + i);
         s_ea_address_table[io_page + i] = (u16)(ea_page + i);
+        gcm_mirror_offset_entry(ea_page + i, io_page + i);
     }
 }
 
 /* Clear offset table entries for an IO mapping */
 static void clear_offset_table(u32 ea, u32 io, u32 size)
 {
-    u32 pages = size >> 20;
+    u32 pages = (u32)(((u64)size + 0xFFFFFu) >> 20);
     u32 ea_page = ea >> 20;
     u32 io_page = io >> 20;
 
     for (u32 i = 0; i < pages && (ea_page + i) < 65536 && (io_page + i) < 65536; i++) {
         s_io_address_table[ea_page + i] = 0xFFFF;
         s_ea_address_table[io_page + i] = 0xFFFF;
+        gcm_mirror_offset_entry(ea_page + i, io_page + i);
     }
 }
 
@@ -509,6 +522,7 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
     memset(s_labels, 0, sizeof(s_labels));
     memset(s_io_address_table, 0xFF, sizeof(s_io_address_table));
     memset(s_ea_address_table, 0xFF, sizeof(s_ea_address_table));
+    s_offset_tables_published = 0;
 
     /*
      * Populate a plausible configuration.
@@ -529,6 +543,7 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
      * producing plausible-but-wrong offsets instead of a translation failure. */
     memset(s_io_address_table, 0xFF, sizeof(s_io_address_table));
     memset(s_ea_address_table, 0xFF, sizeof(s_ea_address_table));
+    s_offset_tables_published = 0;
     s_current_display_buffer_id = 0;
     s_flip_handler = NULL;
     s_vblank_handler = NULL;
@@ -3051,6 +3066,7 @@ static void gcm_publish_offset_tables(void)
         vm_write16(GCM_OFFSET_TABLE_IO_ADDR + i * 2, s_io_address_table[i]);
         vm_write16(GCM_OFFSET_TABLE_EA_ADDR + i * 2, s_ea_address_table[i]);
     }
+    s_offset_tables_published = 1;
 }
 
 s32 cellGcmGetOffsetTable(CellGcmOffsetTable* table)
@@ -3823,6 +3839,7 @@ void cellGcmTerminate(void)
     memset(s_labels, 0, sizeof(s_labels));
     memset(s_io_address_table, 0xFF, sizeof(s_io_address_table));
     memset(s_ea_address_table, 0xFF, sizeof(s_ea_address_table));
+    s_offset_tables_published = 0;
 
     s_flip_handler     = NULL;
     s_vblank_handler   = NULL;
@@ -3840,6 +3857,7 @@ void cellGcmTerminate(void)
      * producing plausible-but-wrong offsets instead of a translation failure. */
     memset(s_io_address_table, 0xFF, sizeof(s_io_address_table));
     memset(s_ea_address_table, 0xFF, sizeof(s_ea_address_table));
+    s_offset_tables_published = 0;
     s_current_display_buffer_id = 0;
     s_last_flip_time = 0;
 }
