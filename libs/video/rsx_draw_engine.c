@@ -2594,6 +2594,12 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
         mask |= 1u << u;
         eng_decode_sampler(t.filter, t.wrap, t.control0, t.format, t.border_color, &samplers[u]);
 
+        const u32 base_fmt = t.format & RSX_TEX_FMT_BASE_MASK & ~(u32)RSX_TEX_FMT_UNNORM;
+        /* Block-compressed textures come from guest memory. A surface at
+         * the same offset cannot supply the compressed bytes. */
+        if (base_fmt == RSX_TEX_FMT_DXT1 || base_fmt == RSX_TEX_FMT_DXT23 ||
+            base_fmt == RSX_TEX_FMT_DXT45) goto guest_texture;
+
         int sampled = -1, own = 0, surface_at = -1;
         for (u32 i = 0; i < g.n_surfaces; i++) {
             if (!g.surfaces[i].handle || g.surfaces[i].location != t.location ||
@@ -2607,7 +2613,6 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
             sampled = (int)i;
             break;
         }
-        const u32 base_fmt = t.format & RSX_TEX_FMT_BASE_MASK & ~(u32)RSX_TEX_FMT_UNNORM;
         /* The depth at this address, when it was written after any colour
          * there: a depth-only pass names its zeta as a colour target too. */
         int zsrc = -1;
@@ -2716,6 +2721,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                 }
             if (textures[u]) continue;
         }
+guest_texture:
         textures[u] = eng_texture_slot(t.location, t.offset, t.format,
                                        t.width, t.height, t.mipmaps, t.pitch,
                                        (int)t.cubemap, t.remap & 0xFFFFu,

@@ -216,6 +216,98 @@ static int benchmark(void)
     printf("benchmark checksum=%u\n",checksum);return 0;
 }
 
+/* Resistance: Fall of Man's world lighting stream (UB256 x4, stride 4) sits
+ * at VERTEX_DATA_BASE_OFFSET + array offset = 0x1Fxxxxxx, past the end of
+ * local memory; wrapped at 28 bits it is local 0x0Fxxxxxx. Here the sum is
+ * 0x10000100, which must read local 0x100, through the stable span and
+ * through the per-element fetch. */
+static void test_offset_wraps_at_28_bits(void)
+{
+    memset(guest, 0, sizeof guest);
+    mapped_end[0] = mapped_end[1] = GUEST;
+    const u32 local = 0x0100;
+    for (u32 v = 0; v < 4; v++)
+        for (u32 c = 0; c < 4; c++) guest[0][local + v * 4 + c] = (u8)(10 * v + c + 1);
+
+    for (int stable = 0; stable < 2; stable++) {
+        rsx_vertex_fetch_plan plan;
+        memset(&plan, 0, sizeof plan);
+        rsx_vertex_layout_plan_init(&plan.layout, 1u << 4);
+        plan.base_offset = 0x0D9272C0u;
+        plan.guest_ptr = guest_ptr;
+        rsx_vertex_fetch_attr* f = &plan.attr[4];
+        f->desc.type = RSX_VTX_TYPE_UINT8;
+        f->desc.size = 4;
+        f->desc.stride = 4;
+        f->desc.location = 0;
+        f->desc.offset = 0x10000000u + local - plan.base_offset;
+        f->elem_size = rsx_vertex_attrib_size(f->desc.type, f->desc.size);
+        f->stride = 4;
+        rsx_vertex_ref refs[4];
+        for (u32 v = 0; v < 4; v++) { refs[v].vertex_id = v; refs[v].base_index = 0; }
+        if (stable) {
+            rsx_vertex_fetch_plan_prepare(&plan, refs, 4);
+            CHECK(plan.attr[4].stable_base == guest[0] + local,
+                  "stable span not at the wrapped offset");
+        }
+        for (u32 v = 0; v < 4; v++) {
+            float out[4] = {0, 0, 0, 0};
+            CHECK(rsx_vertex_fetch_one(&plan, &refs[v], (u8*)out), "fetch %u failed", v);
+            CHECK(out[0] == 10.0f * v + 1 && out[3] == 10.0f * v + 4,
+                  "%s fetch vertex %u read %g..%g", stable ? "stable" : "per-element",
+                  v, out[0], out[3]);
+        }
+    }
+}
+
+static void put_be_f32(u8* p, float f)
+{
+    u32 u;
+    memcpy(&u, &f, 4);
+    p[0] = (u8)(u >> 24); p[1] = (u8)(u >> 16); p[2] = (u8)(u >> 8); p[3] = (u8)u;
+}
+
+/* Attribute 0 holds elements (10,11,12), (20,21,22), ...: frequency 1 with
+ * modulo gives every vertex element 0; with division, vertex i element i. */
+static void test_modulo_frequency_one(void)
+{
+    enum { VERTS = 4 };
+    mapped_end[0] = GUEST;
+    for (u32 e = 0; e < VERTS; e++)
+        for (u32 c = 0; c < 3; c++)
+            put_be_f32(&guest[0][256 + e * 12 + c * 4], (float)(10 * (e + 1) + c));
+    rsx_vertex_ref refs[VERTS];
+    for (u32 i = 0; i < VERTS; i++) { refs[i].vertex_id = i; refs[i].base_index = 0; }
+
+    for (u32 modulo = 0; modulo < 2; modulo++) {
+        rsx_vertex_fetch_plan plan;
+        memset(&plan, 0, sizeof plan);
+        rsx_vertex_layout_plan_init(&plan.layout, 1u);
+        plan.divider_mask = modulo;
+        plan.guest_ptr = guest_ptr;
+        rsx_vertex_fetch_attr* f = &plan.attr[0];
+        f->desc.type = RSX_VTX_TYPE_FLOAT;
+        f->desc.size = 3;
+        f->desc.stride = 12;
+        f->desc.frequency = 1;
+        f->desc.offset = 256;
+        f->elem_size = 12;
+        f->stride = 12;
+        rsx_vertex_fetch_plan_prepare(&plan, refs, VERTS);
+        CHECK(f->stable_base && f->stable_first == 0 &&
+              f->stable_last == (modulo ? 0u : VERTS - 1u),
+              "modulo %u: stable range %u..%u", modulo, f->stable_first, f->stable_last);
+        for (u32 i = 0; i < VERTS; i++) {
+            const float want = modulo ? 10.0f : (float)(10 * (i + 1));
+            float one[4];
+            CHECK(rsx_vertex_fetch_one(&plan, &refs[i], (u8*)one) &&
+                  one[0] == want && one[2] == want + 2.0f,
+                  "modulo %u vertex %u: fetch_one (%g,%g,%g), want x %g", modulo, i,
+                  one[0], one[1], one[2], want);
+        }
+    }
+}
+
 int main(int argc,char** argv)
 {
     test_offset_wraps_at_28_bits();
@@ -259,7 +351,7 @@ int main(int argc,char** argv)
             for (u32 i = 0; i < count && ok_one; i++)
                 ok_one = rsx_vertex_fetch_one(&plan, &refs[i], one + (size_t)i * stride);
             const int ok_many = rsx_vertex_fetch_many(&plan, refs, count, many);
-            CHECK(ok_one == ok_many, "plan %d: fetch_many %d, fetch_one %d", n, ok_many, ok_one);
+            CHECK((ok_one != 0) == (ok_many != 0), "plan %d: fetch_many %d, fetch_one %d", n, ok_many, ok_one);
             CHECK(!ok_one || !memcmp(one, many, (size_t)count * stride),
                   "plan %d: fetch_many vertices differ from fetch_one", n);
             if (ok_one) fetched++;
