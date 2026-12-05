@@ -1343,7 +1343,7 @@ static int rsx_fp_decompile_internal(
                 : "#define _rsx_wpos(p) (p)\n");
         } else {
             const double inv_scale = 1.0 / s_wpos_scale;
-            char wpos[256];
+            char wpos[320];
             snprintf(wpos, sizeof wpos, buffered
                 ? "#define _rsx_wpos_scale(p) float4((p).xy * %.9g, (p).zw)\n"
                   "#define _rsx_wpos(p) _rsx_wpos_window(_rsx_wpos_scale(p))\n"
