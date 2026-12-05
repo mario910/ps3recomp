@@ -31,6 +31,7 @@ void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (vo
 void ppu_resv_break_store(uint64_t ea) { (void)ea; }
 void sys_event_queue_cancel_by_id(u32 id) { (void)id; }
 void sys_event_queue_uncancel_by_id(u32 id) { (void)id; }
+void spu_thread_publish_ctx(uint32_t tid, void* ctx) { (void)tid; (void)ctx; abort(); }
 
 extern void (*g_spu_line_commit_hook)(uint32_t);
 /* Defined by libs/video/rsx_commands.c, which calls it after an RSX semaphore

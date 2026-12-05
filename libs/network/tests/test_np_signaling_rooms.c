@@ -15,6 +15,7 @@
 #include "../sceNpSignaling.c"
 
 #include <assert.h>
+#include "../../../tests/ppu_wake_fixture.h"
 
 uint8_t* vm_base;
 int g_resv_store_active;
