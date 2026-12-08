@@ -85,6 +85,7 @@ typedef struct {
     u32 last_submit_reason;
     rsx_be_render_state pipeline_rs;   /* the last pipeline's render state */
     u32 pipeline_input_mask;
+    int pipeline_uses_user_clip;
     float first_fp_constant[4];
     int n_draw, n_clear_color, n_clear_ds, n_present;
     u32 cleared[STUB_MAX_CLEARED];
@@ -189,6 +190,7 @@ static u32 stub_pipeline_create(void* u, const char* vs, const char* ps,
     stub.pipeline_rt_count = rt_count;
     stub.pipeline_rs = *rs;
     stub.pipeline_input_mask = layout->mask;
+    stub.pipeline_uses_user_clip = strstr(vs, "SV_ClipDistance") != NULL;
     return stub_handle();
 }
 
@@ -1670,8 +1672,28 @@ static void test_per_draw_program_pair(void)
     program_vertex_input(3);draw_triangle();
     CHECK(stub.n_pipeline_create==2 && stub.pipeline_input_mask==(1u<<3) && stub.draw_stride==16,
           "changed vertex bytes are re-resolved for the next draw's layout and pipeline");
+
+    const u32 unclipped_pipeline = stub.bound_pipeline;
+    m(0x1478, 1u << 8);  /* UC2 clips positive distances. */
+    draw_triangle();
+    CHECK(stub.bound_pipeline == unclipped_pipeline && stub.n_pipeline_create == 2,
+          "a clip operation without its vertex output does not change the pipeline");
+    m(0x1ff4, 1u << 7);  /* Export UC1 only. */
+    draw_triangle();
+    CHECK(stub.bound_pipeline == unclipped_pipeline && stub.n_pipeline_create == 2,
+          "a different clip output does not activate UC2");
+    m(0x1ff4, 1u << 8);  /* Export UC2. */
+    draw_triangle();
+    CHECK(stub.bound_pipeline != unclipped_pipeline && stub.n_pipeline_create == 3 &&
+          stub.pipeline_uses_user_clip,
+          "an enabled clip operation with its vertex output uses a clip pipeline");
+    m(0x1ff4, 0);
+    draw_triangle();
+    CHECK(stub.bound_pipeline == unclipped_pipeline && stub.n_pipeline_create == 3,
+          "turning off the vertex output reuses the unclipped pipeline");
+
     m(0x08e4,0);draw_triangle();
-    CHECK(stub.n_pipeline_create==3 && stub.pipeline_input_mask==0xffffu && stub.draw_stride==256,
+    CHECK(stub.n_pipeline_create==4 && stub.pipeline_input_mask==0xffffu && stub.draw_stride==256,
           "missing fragment program returns to the full fixed-function layout");
     engine_down();
 }

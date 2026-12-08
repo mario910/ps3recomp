@@ -1996,14 +1996,19 @@ static int eng_debug_fp(u64 fp_hash, u32 pipeline)
 static u32 eng_user_clip_key(void)
 {
     const u32 ctl = rsx_dsp_reg(&g.rsx, 0x1478u);
-    if (!ctl) return 0;
+    /* SET_VERTEX_ATTRIB_OUTPUT_MASK bits 6..11 enable UC0..UC5. A
+     * clip operation can remain set while another shader reuses those
+     * output lanes or leaves them at their default values. */
+    const u32 clip_outputs = (rsx_dsp_reg(&g.rsx, 0x1FF4u) >> 6) & 0x3Fu;
+    if (!ctl || !clip_outputs) return 0;
     static int on = -1;
     if (on < 0) { const char* e = getenv("PS3RECOMP_ENG_USER_CLIP"); on = e ? atoi(e) : 1; }
     if (!on) return 0;
     u32 key = 0;
     for (u32 p = 0; p < 6; p++) {
         const u32 op = (ctl >> (p * 4u)) & 0xFu;
-        if (op == 1u || op == 2u) key |= op << (p * 2u);
+        if ((clip_outputs & (1u << p)) && (op == 1u || op == 2u))
+            key |= op << (p * 2u);
     }
     return key;
 }
