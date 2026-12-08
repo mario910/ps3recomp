@@ -3,6 +3,7 @@
  */
 
 #include "sys_fs.h"
+#include "../../include/ps3emu/host_controls.h"
 #include "../../libs/filesystem/edat.h"
 #include "../memory/vm.h"
 #include "../platform/ps3_dev_flash.h"
@@ -610,6 +611,8 @@ int64_t sys_fs_read(ppu_context* ctx)
     vm_note_write(buf_addr, (size_t)size);   /* kernel write into guest memory (#727) */
     size_t nread = fread(buf, 1, (size_t)size, fp);
     vm_note_write_check(nread < (size_t)size && ferror(fp) && errno == EFAULT, "sys_fs read");
+    if (nread && pos_before >= 0) { ps3_host_read_patch_fn patch = ps3_host_get_read_patch();
+        if (patch) patch((uint64_t)pos_before, (uint8_t*)buf, nread); }
 
     /* PS3_FSTRACE=<n>: every nth read, the fd and the file offset it came from.
      *

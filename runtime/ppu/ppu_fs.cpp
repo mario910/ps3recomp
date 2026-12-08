@@ -92,6 +92,7 @@ extern "C" void     vm_write64(uint64_t a, uint64_t v);
 #include "../platform/win32_backtrace.h"   /* RtlCaptureStackBackTrace / GetModuleHandleA on POSIX */
 #include "ps3emu/log_first.h"
 #include "ps3emu/ps3_env_once.h"   /* ps3_env_once: each switch looked up once */
+#include "ps3emu/host_controls.h"
 
 /* Host root that the PS3 mount points map into (dir containing PS3_GAME). */
 extern "C" const char* ppu_vfs_root = ".";
@@ -542,6 +543,9 @@ static void cellFsRead(ppu_context* ctx)
     vm_note_write(buf, (size_t)nbytes);   /* kernel write into guest memory */
     size_t n = fread(vm_base + buf, 1, (size_t)nbytes, f);   /* raw bytes, no swap */
     vm_note_write_check(n < (size_t)nbytes && ferror(f) && errno == EFAULT, "cellFsRead");
+    if (n && fpos_before >= 0)
+        if (ps3_host_read_patch_fn patch = ps3_host_get_read_patch())
+            patch((uint64_t)fpos_before, vm_base + buf, n);
     /* PS3_FSLOG_EOF=<fd>,<bytes>: report end-of-file past <bytes> on one descriptor.
      * The intro cinematic is 28 seconds and this port renders it at a few frames
      * a second, so it cannot be watched to its end -- truncating the stream makes
@@ -1158,6 +1162,9 @@ static void fs_aio_submit(ppu_context* ctx, bool write)
         if (write) fflush(f);
         if (pos >= 0) HOST_FSEEK64(f, pos);
         HOST_UNLOCKFILE(f);
+        if (!write && n)
+            if (ps3_host_read_patch_fn patch = ps3_host_get_read_patch())
+                patch(offset, vm_base + buf, n);
         err = (!write || n == size) ? CELL_OK : CELL_FS_EIO;
     }
     if (ps3_env_once("PS3_FSLOG"))

@@ -49,6 +49,11 @@ unsigned ps3_host_texture_pack_generation(void);
  * centred, with bars on the remaining sides. Never larger than the target. */
 typedef struct ps3_host_rect {int x,y;unsigned width,height;} ps3_host_rect;
 ps3_host_rect ps3_host_fit_rect(unsigned target_w,unsigned target_h,unsigned source_w,unsigned source_h);
+/* Optional port hook run on the host bytes of every guest file read (cellFs),
+ * with the file offset they came from. It may rewrite them in place. */
+typedef void (*ps3_host_read_patch_fn)(uint64_t file_offset,uint8_t* data,size_t bytes);
+void ps3_host_set_read_patch(ps3_host_read_patch_fn fn);
+ps3_host_read_patch_fn ps3_host_get_read_patch(void);
 /* Single mixer consumer; ramp changes over one block to avoid a hard edge.
  * gain belongs to that consumer, not to the settings-writer thread. */
 void ps3_host_apply_volume(float* stereo,size_t frames,float* gain);
