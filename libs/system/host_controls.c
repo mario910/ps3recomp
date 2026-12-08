@@ -1,5 +1,4 @@
 #include "ps3emu/host_controls.h"
-#include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -81,13 +80,12 @@ unsigned ps3_host_texture_pack_generation(void) {return (unsigned)host_load(&s_t
 static ps3_host_read_patch_fn s_read_patch;
 void ps3_host_set_read_patch(ps3_host_read_patch_fn fn) {s_read_patch=fn;}
 ps3_host_read_patch_fn ps3_host_get_read_patch(void) {return s_read_patch;}
+static host_atomic_int s_fill_window;
+void ps3_host_set_fill_window(int fill) {host_store(&s_fill_window,fill?1:0);}
 ps3_host_rect ps3_host_fit_rect(unsigned tw,unsigned th,unsigned sw,unsigned sh) {
     ps3_host_rect r={0,0,tw,th};
     if(!tw||!th||!sw||!sh)return r;
-    /* Experimental ultrawide: the game widened its own camera, so fill. */
-    static int stretch=-1;
-    if(stretch<0){const char* a=getenv("BUZZ_ASPECT");stretch=a&&*a;}
-    if(stretch)return r;
+    if(host_load(&s_fill_window))return r;
     /* Compare tw/th with sw/sh in 64-bit integers: no rounding drift. */
     if((unsigned long long)tw*sh>(unsigned long long)th*sw) {
         r.width=(unsigned)(((unsigned long long)th*sw+sh/2)/sh);if(!r.width)r.width=1;

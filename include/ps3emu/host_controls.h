@@ -49,6 +49,9 @@ unsigned ps3_host_texture_pack_generation(void);
  * centred, with bars on the remaining sides. Never larger than the target. */
 typedef struct ps3_host_rect {int x,y;unsigned width,height;} ps3_host_rect;
 ps3_host_rect ps3_host_fit_rect(unsigned target_w,unsigned target_h,unsigned source_w,unsigned source_h);
+/* The port widened the game's own camera to the window shape: fit_rect then
+ * fills the target instead of letterboxing. Set once before the first present. */
+void ps3_host_set_fill_window(int fill);
 /* Optional port hook run on the host bytes of every guest file read (cellFs),
  * with the file offset they came from. It may rewrite them in place. */
 typedef void (*ps3_host_read_patch_fn)(uint64_t file_offset,uint8_t* data,size_t bytes);
