@@ -19,7 +19,19 @@ static const char s_present_vs[] =
 static const char s_present_ps[] =
     "Texture2D frame:register(t0);SamplerState smp:register(s0);\n"
     "struct V{float4 p:SV_POSITION;float2 uv:TEXCOORD0;};\n"
-    "float4 main(V i):SV_TARGET{return float4(frame.Sample(smp,i.uv).rgb,1);}\n";
+    /* Shrinking (a 1440p frame in a 1080p-tall window): one bilinear tap
+     * reads only 2 of the source rows behind each output pixel, so thin
+     * strokes -- text above all -- come and go and look jagged. Average a
+     * grid of taps spread over the pixel's footprint instead, a box filter
+     * per axis. Enlarging keeps the single tap. */
+    "float4 main(V i):SV_TARGET{\n"
+    "float2 sz;frame.GetDimensions(sz.x,sz.y);\n"
+    "float2 d=float2(ddx(i.uv).x,ddy(i.uv).y);float2 f=abs(d)*sz;\n"
+    "if(f.x<=1.001&&f.y<=1.001)return float4(frame.Sample(smp,i.uv).rgb,1);\n"
+    "int2 n=clamp((int2)ceil(f-0.001),1,4);float2 st=d/float2(n);float3 c=0;\n"
+    "[loop]for(int y=0;y<n.y;y++)[loop]for(int x=0;x<n.x;x++)\n"
+    "c+=frame.SampleLevel(smp,i.uv+st*(float2(x,y)+0.5-0.5*float2(n)),0).rgb;\n"
+    "return float4(c/(n.x*n.y),1);}\n";
 
 static D3D12_CPU_DESCRIPTOR_HANDLE present_swap_rtv(u32 index)
 {
