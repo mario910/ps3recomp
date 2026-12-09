@@ -1051,9 +1051,6 @@ static unsigned long long park_since;
 /* How long a self-JUMP park may stand with `put` somewhere else before the
  * drain gives up on it being patched and follows `put` instead. */
 #define GCM_PARK_GRACE_MS 50ull
-/* How far past an unpatched park `put` may be for the commands between to
- * belong to the same appended stream (see the jump-park case). */
-#define GCM_PARK_STEP_OVER_BYTES 0x10000u
 /* How close `current` must get to `end` before the runtime will recycle a ring
  * on the title's behalf. One gcmReserve is 8 bytes; a page of slack keeps a
  * title that is merely near the end from being touched. */
@@ -2455,30 +2452,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                                  vm_read32(ea) == w) {
                           park_active = 0;
                           gcm_fifo_dump_around(s_fifo_getoff);
-                          /* `put` a little way past the park, in the same
-                           * stream: the title appended its next commands
-                           * straight after the park word and never patched
-                           * it. Whatever the patch would have been (a NOP or
-                           * a JUMP to the next word), the RSX goes on at
-                           * park+4, so step over the park and run them.
-                           * Resyncing to put dropped them: Buzz! Quiz World
-                           * parks at 0x...590 with put 0x14 bytes on, and the
-                           * words skipped were a semaphore release that a
-                           * SPURS job waits on -- a black screen at the
-                           * player-join screen, once a session. A put behind
-                           * the park or far away (another segment, the
-                           * inFAMOUS 2 ring start above) still resyncs. */
-                          if (put > s_fifo_getoff && put - s_fifo_getoff <= GCM_PARK_STEP_OVER_BYTES &&
-                              gcm_io2ea(s_fifo_getoff + 4)) {
-                              static int n = 0;
-                              if (PS3_LOG_FIRST(n, 8))
-                                  fprintf(stderr, "[cellGcmSys] FIFO park at 0x%08X never patched;"
-                                          " stepping over it to the %u bytes before put 0x%08X\n",
-                                          s_fifo_getoff, put - s_fifo_getoff - 4u, put);
-                              s_fifo_getoff += 4;
-                          } else {
-                              gcm_fifo_resync_why("jump-park", &s_fifo_getoff, put);
-                          }
+                          gcm_fifo_resync_why("jump-park", &s_fifo_getoff, put);
                       }
                   }
                   why = "parked";
