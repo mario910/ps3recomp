@@ -34,8 +34,7 @@ typedef struct Batch {
     SpursPoolRange range_buf[32];
 } Batch;
 static struct {
-    SRWLOCK admission, lock;
-    CONDITION_VARIABLE work, done;
+    SRWLOCK admission;
     HANDLE threads[8];
     unsigned workers;        /* lanes = virtual SPU ids 1..workers */
     unsigned thread_count;   /* workers + helpers */
@@ -44,13 +43,41 @@ static struct {
     CONDITION_VARIABLE token_free;
     unsigned token_busy;
     uint32_t instance;
-    int initialized, stopping;
+    int initialized;
+    /* Idle workers sample stopping, head and borrowed_lanes without the
+     * queue lock. All concurrent writes must pair with those atomic reads.
+     * Only the locked path may dereference a batch or claim a lane. */
+    int stopping;
     Batch* head;
     Batch* tail;
     unsigned active_batches;
     unsigned busy_lanes, borrowed_lanes;
     int caller_help;
 } pool;
+/* The queue is exclusively locked, including at the stage barrier. On
+ * macOS let pthread_cond_wait release and reacquire that same mutex instead
+ * of passing through the SRW emulation and a second mutex per condition.
+ * Admission and dynamic lane tokens have separate synchronization. */
+#ifdef __APPLE__
+static pthread_mutex_t queue_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t work_ready = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t done_ready = PTHREAD_COND_INITIALIZER;
+static inline void queue_lock(void) { pthread_mutex_lock(&queue_mutex); }
+static inline void queue_unlock(void) { pthread_mutex_unlock(&queue_mutex); }
+static inline void queue_wait(pthread_cond_t* cv) { pthread_cond_wait(cv, &queue_mutex); }
+static inline void queue_broadcast(pthread_cond_t* cv) { pthread_cond_broadcast(cv); }
+#else
+static SRWLOCK queue_mutex = SRWLOCK_INIT;
+static CONDITION_VARIABLE work_ready = CONDITION_VARIABLE_INIT;
+static CONDITION_VARIABLE done_ready = CONDITION_VARIABLE_INIT;
+static inline void queue_lock(void) { AcquireSRWLockExclusive(&queue_mutex); }
+static inline void queue_unlock(void) { ReleaseSRWLockExclusive(&queue_mutex); }
+static inline void queue_wait(CONDITION_VARIABLE* cv) {
+    SleepConditionVariableSRW(cv, &queue_mutex, INFINITE, 0);
+}
+static inline void queue_broadcast(CONDITION_VARIABLE* cv) { WakeAllConditionVariable(cv); }
+#endif
+
 static _Thread_local int in_worker;
 static _Thread_local unsigned t_lane_token, t_lane_preferred;
 /* Dynamic lane ids (SPURS_POOL_HELPERS): with more workers than ids, a job
@@ -86,7 +113,7 @@ void spurs_job_pool_lane_release(void)
     t_lane_token = 0;
 }
 
-/* Caller holds pool.lock. A submitting thread may claim its own tail batch;
+/* Caller holds the queue lock. A submitting thread may claim its own tail batch;
  * remove it without changing the order of other ready batches. */
 static unsigned claim(Batch* batch)
 {
@@ -95,7 +122,7 @@ static unsigned claim(Batch* batch)
         Batch* previous = NULL;
         for (Batch* at = pool.head; at != batch; at = at->next_batch) previous = at;
         if (previous) previous->next_batch = batch->next_batch;
-        else pool.head = batch->next_batch;
+        else __atomic_store_n(&pool.head, batch->next_batch, __ATOMIC_RELEASE);
         if (pool.tail == batch) pool.tail = previous;
     }
     return index;
@@ -118,16 +145,16 @@ int spurs_job_pool_ranges_valid(const SpursPoolRange* ranges, unsigned range_cou
     return 1;
 }
 
-/* Caller holds pool.lock; the batch is not queued. */
+/* Caller holds the queue lock; the batch is not queued. */
 static void enqueue(Batch* batch)
 {
     batch->next_batch = NULL;
     if (pool.tail) pool.tail->next_batch = batch;
-    else pool.head = batch;
+    else __atomic_store_n(&pool.head, batch, __ATOMIC_RELEASE);
     pool.tail = batch;
 }
 
-/* Caller holds pool.lock and has just completed one job of batch. The owner
+/* Caller holds the queue lock and has just completed one job of batch. The owner
  * may return as soon as finished is set (and the lock is dropped), so nothing
  * here touches the batch after that store. */
 static void complete(Batch* batch)
@@ -137,11 +164,11 @@ static void complete(Batch* batch)
         /* Every callback of this stage has returned: all workers that ran
          * one decremented remaining under this lock first. The batch is
          * fully claimed, so it is out of the queue; nothing else uses it. */
-        ReleaseSRWLockExclusive(&pool.lock);
+        queue_unlock();
         unsigned ranges = batch->next_stage(batch->context, batch->range_buf), count = 0;
         if (ranges && !spurs_job_pool_ranges_valid(batch->range_buf, ranges, &count))
             abort(); /* the continuation broke its contract */
-        AcquireSRWLockExclusive(&pool.lock);
+        queue_lock();
         if (ranges) {
             const SpursPoolRange* r = batch->range_buf;
             batch->first = r->first; batch->stride = r->stride; batch->first_index = r->first_index;
@@ -149,14 +176,14 @@ static void complete(Batch* batch)
             batch->count = batch->remaining = count; batch->next = 0;
             if (batch->queued_ns) batch->queued_ns = ps3_ft_now();
             enqueue(batch); /* at the tail: other chains keep their turn */
-            WakeAllConditionVariable(&pool.work);
+            queue_broadcast(&work_ready);
             return;
         }
     }
     if (batch->queued_ns) batch->finished_ns = ps3_ft_now();
     batch->finished = 1;
     --pool.active_batches;
-    WakeAllConditionVariable(&pool.done);
+    queue_broadcast(&done_ready);
 }
 
 static void execute(Batch* batch, unsigned index)
@@ -206,7 +233,7 @@ static uint64_t spin_ticks(void)
     return ticks;
 }
 
-/* Lock-free hint only: the caller re-checks under pool.lock. */
+/* Lock-free hint only: the caller re-checks under the queue lock. */
 static void spin_for_work(unsigned lane_bit)
 {
     const uint64_t ticks = spin_ticks();
@@ -273,18 +300,18 @@ static DWORD WINAPI job_worker(LPVOID argument)
         /* No queued work: do idle job-staging work first (spurs_job.c). */
         while (!__atomic_load_n(&pool.head, __ATOMIC_ACQUIRE) &&
                !__atomic_load_n(&pool.stopping, __ATOMIC_RELAXED) && spurs_job_idle_step()) {}
-        AcquireSRWLockExclusive(&pool.lock);
+        queue_lock();
         while (!pool.stopping && (!pool.head || (pool.borrowed_lanes & lane_bit)))
-            SleepConditionVariableSRW(&pool.work, &pool.lock, INFINITE, 0);
+            queue_wait(&work_ready);
         if (pool.stopping) {
-            ReleaseSRWLockExclusive(&pool.lock);
+            queue_unlock();
             spurs_job_release_thread_context();
             return 0;
         }
         Batch* batch = pool.head;
         unsigned index = claim(batch);
         pool.busy_lanes |= lane_bit;
-        ReleaseSRWLockExclusive(&pool.lock);
+        queue_unlock();
 
         if (!index && batch->queued_ns)
             ps3_ft_span(PS3_FT_POOL_READY, GetCurrentThreadId(), batch->chain,
@@ -292,10 +319,10 @@ static DWORD WINAPI job_worker(LPVOID argument)
         execute(batch, index);
         spurs_job_pool_lane_release();
 
-        AcquireSRWLockExclusive(&pool.lock);
+        queue_lock();
         pool.busy_lanes &= ~lane_bit;
         complete(batch);
-        ReleaseSRWLockExclusive(&pool.lock);
+        queue_unlock();
     }
 }
 
@@ -365,7 +392,7 @@ int spurs_job_pool_run_sequence(uint32_t instance, unsigned nspus, unsigned work
         batch.next_stage = next;
         batch.context = context;
     }
-    AcquireSRWLockExclusive(&pool.lock);
+    queue_lock();
     enqueue(&batch);
     ++pool.active_batches;
     /* Borrow an ID only while its dedicated worker is idle. The ID, not the
@@ -376,36 +403,36 @@ int spurs_job_pool_run_sequence(uint32_t instance, unsigned nspus, unsigned work
         for (unsigned n = 1; n <= pool.workers; ++n)
             if (!((pool.busy_lanes | pool.borrowed_lanes) & (1u << n))) { lane = n; break; }
         if (lane) {
-            pool.borrowed_lanes |= 1u << lane;
+            __atomic_store_n(&pool.borrowed_lanes, pool.borrowed_lanes | (1u << lane), __ATOMIC_RELAXED);
             saved_lane = spurs_job_get_spu_num();
             spurs_job_set_spu_num(lane);
             in_worker = 1;
         }
     }
-    WakeAllConditionVariable(&pool.work);
+    queue_broadcast(&work_ready);
     /* Admission protects initialization/enqueue only, not execution. Ready
      * lists from other chains can fill idle lanes while this list's last
      * job finishes. The caller's stack Batch lives until remaining is zero. */
     ReleaseSRWLockExclusive(&pool.admission);
     while (lane && batch.next < batch.count) {
         unsigned index = claim(&batch);
-        ReleaseSRWLockExclusive(&pool.lock);
+        queue_unlock();
         if (!index && batch.queued_ns)
             ps3_ft_span(PS3_FT_POOL_READY, GetCurrentThreadId(), batch.chain,
                         batch.first, batch.queued_ns, ps3_ft_now());
         execute(&batch, index);
-        AcquireSRWLockExclusive(&pool.lock);
+        queue_lock();
         complete(&batch);
     }
     if (lane) {
         spurs_job_set_spu_num(saved_lane);
         in_worker = 0;
-        pool.borrowed_lanes &= ~(1u << lane);
-        WakeAllConditionVariable(&pool.work);
+        __atomic_store_n(&pool.borrowed_lanes, pool.borrowed_lanes & ~(1u << lane), __ATOMIC_RELAXED);
+        queue_broadcast(&work_ready);
     }
     while (!batch.finished)
-        SleepConditionVariableSRW(&pool.done, &pool.lock, INFINITE, 0);
-    ReleaseSRWLockExclusive(&pool.lock);
+        queue_wait(&done_ready);
+    queue_unlock();
     if (batch.finished_ns)
         ps3_ft_span(PS3_FT_POOL_JOIN, GetCurrentThreadId(), batch.chain,
                     batch.first, batch.finished_ns, ps3_ft_now());
@@ -415,12 +442,12 @@ int spurs_job_pool_run_sequence(uint32_t instance, unsigned nspus, unsigned work
 void spurs_job_pool_shutdown(void)
 {
     AcquireSRWLockExclusive(&pool.admission);
-    AcquireSRWLockExclusive(&pool.lock);
+    queue_lock();
     while (pool.active_batches)
-        SleepConditionVariableSRW(&pool.done, &pool.lock, INFINITE, 0);
-    pool.stopping = 1;
-    WakeAllConditionVariable(&pool.work);
-    ReleaseSRWLockExclusive(&pool.lock);
+        queue_wait(&done_ready);
+    __atomic_store_n(&pool.stopping, 1, __ATOMIC_RELAXED);
+    queue_broadcast(&work_ready);
+    queue_unlock();
     for (unsigned n = 0; n < pool.thread_count; ++n) {
         WaitForSingleObject(pool.threads[n], INFINITE);
         CloseHandle(pool.threads[n]);
@@ -431,6 +458,6 @@ void spurs_job_pool_shutdown(void)
     pool.dynamic = 0;
     pool.instance = 0;
     pool.initialized = 0;
-    pool.stopping = 0;
+    __atomic_store_n(&pool.stopping, 0, __ATOMIC_RELAXED);
     ReleaseSRWLockExclusive(&pool.admission);
 }
