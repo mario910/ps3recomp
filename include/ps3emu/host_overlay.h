@@ -7,7 +7,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-enum { PS3_HOST_OVERLAY_D3D12 = 0, PS3_HOST_OVERLAY_VULKAN = 1 };
+enum { PS3_HOST_OVERLAY_D3D12 = 0, PS3_HOST_OVERLAY_VULKAN = 1, PS3_HOST_OVERLAY_METAL = 2 };
 /* Vulkan: draw runs inside render_pass (load, then present) on the swapchain
  * image, recorded into frame.commands. The queue lock is held for the call,
  * so the hook may submit uploads on queue; it must not present. */
@@ -34,6 +34,9 @@ typedef struct ps3_host_overlay_frame {
      * Snapshotted by the backend, never read from a concurrently active walker. */
     uint64_t game_frame;
     unsigned draw_calls,render_width,render_height;
+    /* Metal: commands is a command buffer, with no active encoder. The
+     * overlay may open a pass that loads and stores this drawable texture. */
+    void* metal_target;
 } ps3_host_overlay_frame;
 typedef struct ps3_host_overlay_hooks {
     int (*message)(void* window,unsigned message,uintptr_t wparam,intptr_t lparam);

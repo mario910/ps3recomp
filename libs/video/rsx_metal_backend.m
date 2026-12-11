@@ -64,12 +64,14 @@
 #include "rsx_fp_decompiler.h"
 #include "rsx_shader_msl.h"
 #include "rsx_texture_layout.h"
+#include "rsx_fsr1.h"
 #include "../../include/ps3emu/ps3_ftrace.h"   /* PS3_FTRACE: encode / GPU wait / readback spans */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "ps3emu/log_first.h"
 #include "ps3emu/host_controls.h"
+#include "ps3emu/host_overlay.h"
 
 #if !TARGET_OS_IPHONE
 @interface RSXMetalWindow : NSWindow
@@ -96,12 +98,34 @@ static id                  s_window_close_observer;
 static NSRect              s_windowed_frame;
 static NSApplicationPresentationOptions s_windowed_presentation;
 static BOOL                s_fullscreen;
+static unsigned            s_requested_window_width, s_requested_window_height;
+static NSSize              s_default_window_size;
 static const NSWindowStyleMask s_windowed_style = NSWindowStyleMaskTitled |
     NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
 #endif
 static int                 s_ready;
 static u32                 s_width  = 1280;
 static u32                 s_height = 720;
+static u32                 s_render_scale = 100;
+
+static u32 scale_edge(u32 value) { return (u32)(((u64)value * s_render_scale + 50u) / 100u); }
+/* Select the pixel that contains the centre of the output pixel. */
+static u32 scale_sample(u32 index, u32 numerator, u32 denominator)
+{
+    return (u32)(((u64)index * 2u + 1u) * numerator / (2u * denominator));
+}
+
+static unsigned color_pixel_bytes(MTLPixelFormat format)
+{
+    switch (format) {
+    case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatBGRA8Unorm:
+    case MTLPixelFormatR32Float: return 4;
+    case MTLPixelFormatRGBA16Float: return 8;
+    case MTLPixelFormatRGBA32Float: return 16;
+    default: return 0;
+    }
+}
+
 
 /* Each initialization owns its counters. A drawable callback retained by the
  * compositor can outlive shutdown without writing into a later session. */
@@ -621,6 +645,27 @@ static void apply_window_fullscreen(BOOL fullscreen)
             fullscreen, s_window.contentView.bounds.size.width, s_window.contentView.bounds.size.height);
 }
 
+static void apply_window_size(void)
+{
+    if (!s_window || s_fullscreen) return;
+    unsigned width, height;
+    ps3_host_get_window_size(&width, &height);
+    if (width == s_requested_window_width && height == s_requested_window_height) return;
+    NSScreen* screen = s_window.screen ?: [NSScreen mainScreen];
+    if (!screen) return;
+    s_requested_window_width = width;
+    s_requested_window_height = height;
+    const CGFloat scale = screen.backingScaleFactor;
+    const NSSize wanted = width && height ? NSMakeSize(width / scale, height / scale) : s_default_window_size;
+    const NSRect available = [s_window contentRectForFrameRect:screen.visibleFrame];
+    const CGFloat fit = fmin(1.0, fmin(NSWidth(available) / wanted.width, NSHeight(available) / wanted.height));
+    const NSSize size = NSMakeSize(floor(wanted.width * fit), floor(wanted.height * fit));
+    [s_window setContentSize:size];
+    [s_window center];
+    fprintf(stderr, "[host-controls] Metal window %.0fx%.0f pixels (requested %ux%u)\n",
+            size.width * scale, size.height * scale, width, height);
+}
+
 static int create_window_impl(const char* title)
 {
     [NSApplication sharedApplication];
@@ -634,6 +679,8 @@ static int create_window_impl(const char* title)
                       defer:NO];
     if (!s_window) return -1;
     window_close_observer_start(s_window);
+    s_default_window_size = frame.size;
+    s_requested_window_width = s_requested_window_height = 0;
 
     [s_window setTitle:[NSString stringWithUTF8String:(title ? title : "ps3recomp")]];
     [s_window center];
@@ -652,6 +699,7 @@ static int create_window_impl(const char* title)
 
     [s_window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
+    apply_window_size();
     apply_window_fullscreen(ps3_host_get_fullscreen() == 1);
     fps_start();
     return 0;
@@ -2346,6 +2394,9 @@ static float s_eng_sharpen = -1.0f;
 static id<MTLRenderPipelineState> s_eng_fxaa_pso;
 static MTLPixelFormat             s_eng_fxaa_pso_fmt;
 static id<MTLTexture>             s_eng_fxaa_tex;
+static id<MTLRenderPipelineState> s_eng_fsr_easu, s_eng_fsr_rcas;
+static id<MTLTexture>             s_eng_fsr_mid, s_eng_fsr_output;
+static int                        s_eng_fsr_failed;
 
 static float eng_sharpen_from(const char* e)
 {
@@ -2661,6 +2712,11 @@ static void eng_shutdown(void* user)
     s_eng_linear_sampler = nil;
     s_eng_fxaa_pso = nil;
     s_eng_fxaa_tex = nil;
+    s_eng_fsr_mid = nil;
+    s_eng_fsr_output = nil;
+    s_eng_fsr_easu = nil;
+    s_eng_fsr_rcas = nil;
+    s_eng_fsr_failed = 0;
     s_eng_active = 0;
     s_eng_encoding_failed = 0;
     s_eng_checked_completed = 0;
@@ -2759,15 +2815,36 @@ static u32 eng_color_target_create(void* user, rsx_be_format fmt, u32 w, u32 h,
         [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:eng_pixel_format(fmt)
                                                            width:w height:h
                                                        mipmapped:NO];
+    td.width = scale_edge(w);
+    td.height = scale_edge(h);
     /* PixelFormatView because a unit sampling this target wears its own
      * TEXTURE_CONTROL1 crossbar as a view swizzle. */
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead |
                MTLTextureUsagePixelFormatView;
     id<MTLTexture> t = [s_dev newTextureWithDescriptor:td];
     if (!t) return 0;
-    if (seed && seed_row_bytes)
-        [t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0
-               withBytes:seed bytesPerRow:seed_row_bytes];
+    if (seed && seed_row_bytes) {
+        if (s_render_scale == 100) {
+            [t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0
+                   withBytes:seed bytesPerRow:seed_row_bytes];
+        } else {
+            const unsigned bpp = color_pixel_bytes(t.pixelFormat);
+            const size_t pitch = t.width * bpp;
+            u8* rows = bpp ? malloc(pitch * t.height) : NULL;
+            if (!rows) return 0;
+            for (u32 y = 0; y < t.height; ++y) {
+                const u32 ry = scale_sample(y, 100, s_render_scale);
+                const u8* src = (const u8*)seed + (size_t)(ry < h ? ry : h - 1) * seed_row_bytes;
+                for (u32 x = 0; x < t.width; ++x) {
+                    const u32 rx = scale_sample(x, 100, s_render_scale);
+                    memcpy(rows + y * pitch + x * bpp, src + (rx < w ? rx : w - 1) * bpp, bpp);
+                }
+            }
+            [t replaceRegion:MTLRegionMake2D(0, 0, t.width, t.height) mipmapLevel:0
+                   withBytes:rows bytesPerRow:pitch];
+            free(rows);
+        }
+    }
     return eng_obj_add(t);
 }
 
@@ -2828,6 +2905,8 @@ static u32 eng_depth_target_create(void* user, u32 w, u32 h)
 {
     (void)user;
     if (!s_dev || !w || !h) return 0;
+    w = scale_edge(w);
+    h = scale_edge(h);
     MTLTextureDescriptor* td =
         [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTL_DEPTH_FORMAT
                                                            width:w height:h
@@ -3579,6 +3658,69 @@ static id<MTLTexture> eng_fxaa(id<MTLCommandBuffer> cb, id<MTLTexture> src)
     return s_eng_fxaa_tex;
 }
 
+static id<MTLRenderPipelineState> eng_fsr_pipeline(const char* shader, const char* label)
+{
+    MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [s_eng_helper_lib newFunctionWithName:@"eng_fullscreen_vs"];
+    pd.fragmentFunction = eng_function(shader, RSX_SHADER_STAGE_FRAGMENT, label);
+    if (!pd.fragmentFunction) return nil;
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    NSError* error = nil;
+    id<MTLRenderPipelineState> pipeline = [s_dev newRenderPipelineStateWithDescriptor:pd error:&error];
+    if (!pipeline)
+        fprintf(stderr, "[rsx engine/metal] FSR shader failed: %s\n", error.localizedDescription.UTF8String);
+    return pipeline;
+}
+
+static int eng_fsr_pass(id<MTLCommandBuffer> cb, id<MTLRenderPipelineState> pipe,
+                        id<MTLTexture> source, id<MTLTexture> target, const float params[8])
+{
+    MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> encoder = [cb renderCommandEncoderWithDescriptor:pass];
+    if (!encoder) return 0;
+    [encoder setRenderPipelineState:pipe];
+    [encoder setFragmentTexture:source atIndex:0];
+    [encoder setFragmentBytes:params length:8 * sizeof(float) atIndex:0];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder endEncoding];
+    return 1;
+}
+
+static id<MTLTexture> eng_fsr(id<MTLCommandBuffer> cb, id<MTLTexture> src,
+                              id<MTLTexture> dst, unsigned sharpness)
+{
+    const NSUInteger w = dst.width, h = dst.height;
+    if (s_eng_fsr_failed || (w <= src.width && h <= src.height)) return src;
+    if (!s_eng_fsr_easu) {
+        s_eng_fsr_easu = eng_fsr_pipeline(rsx_fsr1_easu_ps, "FSR EASU");
+        s_eng_fsr_rcas = eng_fsr_pipeline(rsx_fsr1_rcas_ps, "FSR RCAS");
+        if (!s_eng_fsr_easu || !s_eng_fsr_rcas) {
+            fprintf(stderr, "[rsx engine/metal] FSR pipeline unavailable, using bilinear scaling\n");
+            s_eng_fsr_failed = 1;
+            return src;
+        }
+    }
+    if (!s_eng_fsr_mid || !s_eng_fsr_output || s_eng_fsr_mid.width != w || s_eng_fsr_mid.height != h) {
+        MTLTextureDescriptor* td = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModePrivate;
+        s_eng_fsr_mid = [s_dev newTextureWithDescriptor:td];
+        s_eng_fsr_output = [s_dev newTextureWithDescriptor:td];
+        if (!s_eng_fsr_mid || !s_eng_fsr_output) return src;
+        fprintf(stderr, "[rsx engine/metal] FSR 1 %lux%lu -> %lux%lu\n",
+                (unsigned long)src.width,(unsigned long)src.height,(unsigned long)w,(unsigned long)h);
+    }
+    const float params[8] = { (float)src.width, (float)src.height, (float)w, (float)h,
+                             rsx_fsr1_sharpness(sharpness), 0.0f, 0.0f, 0.0f };
+    if (!eng_fsr_pass(cb, s_eng_fsr_easu, src, s_eng_fsr_mid, params) ||
+        !eng_fsr_pass(cb, s_eng_fsr_rcas, s_eng_fsr_mid, s_eng_fsr_output, params)) return src;
+    return s_eng_fsr_output;
+}
+
 /* Put a surface on the drawable. A straight blit would need matching formats
  * and sizes; a full-screen sample needs neither, and the guest's surfaces are
  * routinely a different size from the window.
@@ -3592,6 +3734,9 @@ static void eng_blit_to_display(id<MTLCommandBuffer> cb, id<MTLTexture> src,
     if (!src || !dst || !s_eng_helper_lib) return;
     eng_post_options();
     if (s_eng_fxaa) { id<MTLTexture> t = eng_fxaa(cb, src); if (t) src = t; }
+    unsigned filter, sharpness;
+    ps3_host_get_upscaler(&filter, &sharpness);
+    if (filter == PS3_HOST_UPSCALE_FSR1) src = eng_fsr(cb, src, dst, sharpness);
     if (!s_eng_blit_pso || s_eng_blit_pso_fmt != [dst pixelFormat]) {
         MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
         pd.vertexFunction   = [s_eng_helper_lib newFunctionWithName:@"eng_fullscreen_vs"];
@@ -3614,7 +3759,7 @@ static void eng_blit_to_display(id<MTLCommandBuffer> cb, id<MTLTexture> src,
     if (!e) return;
     [e setRenderPipelineState:s_eng_blit_pso];
     [e setFragmentTexture:src atIndex:0];
-    [e setFragmentSamplerState:s_eng_point_sampler atIndex:0];
+    [e setFragmentSamplerState:s_eng_linear_sampler atIndex:0];
     /* The video out's gamma (cellVideoOutSetGamma, the title's brightness
      * setting): out = in^gamma, as RPCS3's calibration pass applies it. The
      * sharpening taps are one source texel apart. */
@@ -3626,6 +3771,24 @@ static void eng_blit_to_display(id<MTLCommandBuffer> cb, id<MTLTexture> src,
     [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [e endEncoding];
 }
+
+#if !TARGET_OS_IPHONE
+static void draw_host_overlay(id<MTLCommandBuffer> cb, id<MTLTexture> target,
+                              unsigned draws, unsigned render_width, unsigned render_height)
+{
+    static uint64_t frame_number;
+    if (!ps3_host_overlay_enabled()) return;
+    const ps3_host_overlay_frame frame = {
+        .device = (__bridge void*)s_dev,
+        .commands = (__bridge void*)cb,
+        .width = (unsigned)target.width, .height = (unsigned)target.height,
+        .api = PS3_HOST_OVERLAY_METAL, .game_frame = ++frame_number,
+        .draw_calls = draws, .render_width = render_width, .render_height = render_height,
+        .metal_target = (__bridge void*)target,
+    };
+    ps3_host_overlay_draw(&frame);
+}
+#endif
 
 /* Encode everything recorded so far and commit it.
  *
@@ -3675,6 +3838,11 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
         const u32 ft_nrec = s_eng_rec_count;
         eng_encode_records(cb, stage);
         if (present_dst && dst) eng_blit_to_display(cb, present_dst, dst);
+#if !TARGET_OS_IPHONE
+        if (drawable)
+            draw_host_overlay(cb, dst, rsx_draw_engine_guest_draws(),
+                              (unsigned)present_dst.width, (unsigned)present_dst.height);
+#endif
         if (drawable) { fps_track_drawable(drawable); [cb presentDrawable:drawable]; }
         if (ft_e0) ps3_ft_span(PS3_FT_GPU_ENCODE, 0, present_dst ? 1u : 0u, ft_nrec, ft_e0, ps3_ft_now());
         if (windowed_present) {
@@ -3835,6 +4003,70 @@ static int eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32 h,
     }
 }
 
+static u32 eng_scaled_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
+{
+    return eng_depth_snapshot(user, depth, scale_edge(w), scale_edge(h));
+}
+
+static void eng_scaled_viewport(void* user, float x, float y, float w, float h)
+{
+    const float scale = s_render_scale / 100.0f;
+    eng_set_viewport(user, x * scale, y * scale, w * scale, h * scale);
+}
+
+static void eng_scaled_scissor(void* user, u32 x, u32 y, u32 w, u32 h)
+{
+    const u32 x0 = scale_edge(x), y0 = scale_edge(y);
+    eng_set_scissor(user, x0, y0, scale_edge(x + w) - x0, scale_edge(y + h) - y0);
+}
+
+static int eng_scaled_read_region(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
+                                  void* out, u32 pitch, int depth)
+{
+    id<MTLTexture> tex = eng_obj(surface);
+    if (!tex || !out || !w || !h) return -1;
+    const unsigned bpp = depth ? sizeof(float) : color_pixel_bytes(tex.pixelFormat);
+    const u32 x0 = scale_edge(x), y0 = scale_edge(y);
+    const u32 x1 = scale_edge(x + w), y1 = scale_edge(y + h);
+    if (!bpp || pitch < (size_t)w * bpp || x1 > tex.width || y1 > tex.height ||
+        x1 <= x0 || y1 <= y0) return -1;
+    const u32 width = x1 - x0, height = y1 - y0, row_bytes = width * bpp;
+    u8* pixels = malloc((size_t)row_bytes * height);
+    if (!pixels) return -1;
+    int result = 0;
+    if (depth)
+        result = eng_depth_readback(user, surface, x0, y0, width, height, (float*)pixels, row_bytes);
+    else
+        eng_readback(user, surface, x0, y0, width, height, pixels, row_bytes);
+    if (!result) {
+        for (u32 i = 0; i < h; ++i) {
+            const u32 sy = scale_sample(y + i, s_render_scale, 100) - y0;
+            const u8* src = pixels + (size_t)(sy < height ? sy : height - 1) * row_bytes;
+            u8* dst = (u8*)out + (size_t)i * pitch;
+            for (u32 j = 0; j < w; ++j) {
+                const u32 sx = scale_sample(x + j, s_render_scale, 100) - x0;
+                memcpy(dst + j * bpp, src + (sx < width ? sx : width - 1) * bpp, bpp);
+            }
+        }
+    }
+    free(pixels);
+    return result;
+}
+
+static void eng_scaled_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
+                                void* out, u32 pitch)
+{
+    if (s_render_scale == 100) eng_readback(user, surface, x, y, w, h, out, pitch);
+    else eng_scaled_read_region(user, surface, x, y, w, h, out, pitch, 0);
+}
+
+static int eng_scaled_depth_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
+                                      float* out, u32 pitch)
+{
+    if (s_render_scale == 100) return eng_depth_readback(user, surface, x, y, w, h, out, pitch);
+    return eng_scaled_read_region(user, surface, x, y, w, h, out, pitch, 1);
+}
+
 static const rsx_draw_backend s_engine_backend = {
     .user                 = NULL,
     .init                 = eng_init,
@@ -3850,8 +4082,8 @@ static const rsx_draw_backend s_engine_backend = {
     .surface_view         = eng_surface_view,
     .depth_target_create  = eng_depth_target_create,
     .depth_target_release = eng_obj_release,
-    .depth_snapshot       = eng_depth_snapshot,
-    .depth_readback       = eng_depth_readback,
+    .depth_snapshot       = eng_scaled_depth_snapshot,
+    .depth_readback       = eng_scaled_depth_readback,
     .color_snapshot       = eng_color_snapshot,
     .pipeline_create      = eng_pipeline_create,
     .pipeline_release     = eng_pipeline_release,
@@ -3861,14 +4093,14 @@ static const rsx_draw_backend s_engine_backend = {
     .bind_ps_constants    = eng_bind_ps_constants,
     .bind_textures        = eng_bind_textures,
     .bind_vertex_textures = eng_bind_vertex_textures,
-    .set_viewport         = eng_set_viewport,
-    .set_scissor          = eng_set_scissor,
+    .set_viewport         = eng_scaled_viewport,
+    .set_scissor          = eng_scaled_scissor,
     .set_stencil_ref      = eng_set_stencil_ref,
     .draw                 = eng_draw,
     .clear_color          = eng_clear_color,
     .clear_depth_stencil  = eng_clear_depth_stencil,
     .present              = eng_present,
-    .readback             = eng_readback,
+    .readback             = eng_scaled_readback,
 };
 
 /* ---- public API ---------------------------------------------------------- */
@@ -3949,12 +4181,17 @@ int rsx_metal_backend_init(u32 width, u32 height, const char* title)
          * passes both ways. PS3RECOMP_RSX_ENGINE=vtable is the way back, and
          * it stays that way until the vtable path has nothing left to say. */
         rsx_draw_engine_set_default(1);
+        s_render_scale = rsx_draw_engine_enabled() ? ps3_host_get_render_scale() : 100;
+        rsx_fp_set_render_scale(s_render_scale / 100.0f);
         if (rsx_draw_engine_enabled() &&
             rsx_draw_engine_init(s_width, s_height) == 0) {
             s_eng_active = 1;
         } else {
+            s_render_scale = 100;
+            rsx_fp_set_render_scale(1.0f);
             rsx_set_backend(&s_backend_vtable);
         }
+        fprintf(stderr, "[RSX metal] internal render scale=%u%%\n", s_render_scale);
         fprintf(stderr, "[RSX metal] %s on %s (%ux%u), guest shaders %s, %s path\n",
                 s_headless ? "headless" : "windowed",
                 [[s_dev name] UTF8String], s_width, s_height,
@@ -3983,6 +4220,7 @@ void rsx_metal_backend_shutdown(void)
             s_inflight = nil;
         }
 #if !TARGET_OS_IPHONE
+        if (s_window) ps3_host_overlay_shutdown();
         /* Only touch the main queue when there is AppKit state to tear down:
          * headless runs never pump it, and a dispatch_sync there would hang. */
         if (fps_session() || s_window || s_window_close_observer) {
@@ -4026,8 +4264,22 @@ static int pump_messages_impl(void)
     if (s_headless || !s_ready) return 0;
     @autoreleasepool {
         const int fullscreen = ps3_host_get_fullscreen();
-        if (fullscreen >= 0 && !atomic_load(&s_closed))
-            apply_window_fullscreen(fullscreen != 0);
+        if (!atomic_load(&s_closed)) {
+            if (fullscreen >= 0) apply_window_fullscreen(fullscreen != 0);
+            apply_window_size();
+            if (s_eng_active && s_window.contentView) {
+                unsigned filter, sharpness;
+                ps3_host_get_upscaler(&filter, &sharpness);
+                CGSize size = CGSizeMake(s_width, s_height);
+                if (filter == PS3_HOST_UPSCALE_FSR1) {
+                    const NSRect pixels = [s_window.contentView convertRectToBacking:s_window.contentView.bounds];
+                    const CGFloat fit = fmin(NSWidth(pixels) / s_width, NSHeight(pixels) / s_height);
+                    const CGFloat bounded = fmin(3.0, fmax(1.0, fit));
+                    size = CGSizeMake(round(s_width * bounded), round(s_height * bounded));
+                }
+                if (!CGSizeEqualToSize(s_layer.drawableSize, size)) s_layer.drawableSize = size;
+            }
+        }
         for (;;) {
             NSEvent* ev = [NSApp nextEventMatchingMask:NSEventMaskAny
                                              untilDate:[NSDate distantPast]
@@ -4147,6 +4399,9 @@ void rsx_metal_backend_present(void)
         }
         if (enc) [enc endEncoding];
 
+#if !TARGET_OS_IPHONE
+        if (drawable) draw_host_overlay(cb, target, s_guest_draws, s_width, s_height);
+#endif
         if (drawable) { fps_track_drawable(drawable); [cb presentDrawable:drawable]; }
 
         if (s_headless) {
