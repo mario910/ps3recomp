@@ -2379,6 +2379,7 @@ static id<MTLLibrary>             s_eng_helper_lib;
 static id<MTLRenderPipelineState> s_eng_blit_pso;
 static MTLPixelFormat             s_eng_blit_pso_fmt;
 static id<MTLRenderPipelineState> s_eng_depth_pso;
+static id<MTLRenderPipelineState> s_eng_depth_color_pso;
 static id<MTLSamplerState>        s_eng_point_sampler;
 static id<MTLSamplerState>        s_eng_linear_sampler;   /* FXAA's taps */
 
@@ -2559,6 +2560,24 @@ static NSString* const kEngHelperMSL = @
 "                            depth2d<float> src [[texture(0)]],\n"
 "                            sampler s [[sampler(0)]]) {\n"
 "    return src.sample(s, i.uv);\n"
+"}\n"
+/* Exact floor(clamp(d,0,1)*0xffffff + .5) without double precision.
+ * For 0 < d < 1 the product is (m - m/2^24) / 2^(126-e), where
+ * m is the 24-bit significand. With at least one right shift, the
+ * rounding bias is integral, so floor(m - m/2^24) = m-1 suffices.
+ * With no shift only d == .5 rounds up. */
+"fragment float4 eng_depth_color_fs(BOut i [[stage_in]],\n"
+"                                  depth2d<float> src [[texture(0)]]) {\n"
+"    uint f = as_type<uint>(src.read(uint2(i.pos.xy)));\n"
+"    uint e = f >> 23, m = (f & 0x7fffffu) | 0x800000u;\n"
+"    uint z = 0u;\n"
+"    if (f >= 0x3f800000u && f <= 0x7f800000u) z = 0xffffffu;\n"
+"    else if (e == 126u) z = m - uint(m > 0x800000u);\n"
+"    else if (e >= 102u && e < 126u) {\n"
+"        uint shift = 126u - e;\n"
+"        z = (m - 1u + (1u << (shift - 1u))) >> shift;\n"
+"    }\n"
+"    return float4((z >> 8) & 255u, z & 255u, 0u, z >> 16) / 255.0f;\n"
 "}\n";
 
 static u32 eng_obj_add(id<MTLTexture> t)
@@ -2708,6 +2727,7 @@ static void eng_shutdown(void* user)
     s_eng_helper_lib = nil;
     s_eng_blit_pso = nil;
     s_eng_depth_pso = nil;
+    s_eng_depth_color_pso = nil;
     s_eng_point_sampler = nil;
     s_eng_linear_sampler = nil;
     s_eng_fxaa_pso = nil;
@@ -2953,6 +2973,45 @@ static u32 eng_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
     r->depth = depth;
     r->resolve_dst = dst;
     return dst;
+}
+
+/* Z24S8 sampled as linear A8R8G8B8. Keep this in the existing ordered
+ * resolve stream so earlier draws see the previous contents on reuse. */
+static u32 eng_depth_color_copy(void* user, u32 depth, u32 w, u32 h, u32 reuse)
+{
+    id<MTLTexture> src = eng_obj(depth);
+    /* A 704-line clip can live in a 720-line attachment. The fragment
+     * reads absolute pixel coordinates, so crop without resampling. */
+    const u32 width = scale_edge(w), height = scale_edge(h);
+    if (!src || !s_eng_helper_lib || !w || !h || s_eng_obj_retired[depth - 1] ||
+        src.pixelFormat != MTL_DEPTH_FORMAT || src.sampleCount != 1 ||
+        src.width < width || src.height < height ||
+        s_eng_rec_count >= ENG_MAX_RECORDS) return 0;
+    if (!s_eng_depth_color_pso) {
+        MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [s_eng_helper_lib newFunctionWithName:@"eng_fullscreen_vs"];
+        pd.fragmentFunction = [s_eng_helper_lib newFunctionWithName:@"eng_depth_color_fs"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        NSError* error = nil;
+        s_eng_depth_color_pso = [s_dev newRenderPipelineStateWithDescriptor:pd error:&error];
+        if (!s_eng_depth_color_pso) {
+            fprintf(stderr, "[rsx engine/metal] depth colour pipeline failed: %s\n",
+                    error.localizedDescription.UTF8String);
+            return 0;
+        }
+    }
+    id<MTLTexture> old = eng_obj(reuse);
+    if (!old || s_eng_obj_retired[reuse - 1] || old.width != width ||
+        old.height != height || old.pixelFormat != MTLPixelFormatRGBA8Unorm ||
+        !(old.usage & MTLTextureUsageRenderTarget))
+        reuse = eng_color_target_create(user, RSX_BE_FMT_R8G8B8A8, w, h, NULL, 0);
+    if (!reuse) return 0;
+    EngRecord* r = &s_eng_rec[s_eng_rec_count++];
+    memset(r, 0, sizeof *r);
+    r->kind = ENG_REC_DEPTH_RESOLVE;
+    r->depth = depth;
+    r->resolve_dst = reuse;
+    return reuse;
 }
 
 /* ---- pipelines ----------------------------------------------------------- */
@@ -3446,7 +3505,9 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
             const EngRecord* r = &s_eng_rec[i++];
             id<MTLTexture> src = eng_obj(r->depth);
             id<MTLTexture> dst = eng_obj(r->resolve_dst);
-            if (!src || !dst || !s_eng_depth_pso) { s_eng_encoding_failed = 1; continue; }
+            id<MTLRenderPipelineState> pso = dst.pixelFormat == MTLPixelFormatRGBA8Unorm
+                ? s_eng_depth_color_pso : s_eng_depth_pso;
+            if (!src || !dst || !pso) { s_eng_encoding_failed = 1; continue; }
             MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
             rp.colorAttachments[0].texture     = dst;
             rp.colorAttachments[0].loadAction  = MTLLoadActionDontCare;
@@ -3454,7 +3515,7 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
             id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
             if (!e) { s_eng_encoding_failed = 1; continue; }
             s_ft_resolves++;
-            [e setRenderPipelineState:s_eng_depth_pso];
+            [e setRenderPipelineState:pso];
             [e setFragmentTexture:src atIndex:0];
             [e setFragmentSamplerState:s_eng_point_sampler atIndex:0];
             [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -3529,7 +3590,10 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
          * must each be cleared over their full extent, in record order. */
         if (!fold_clears && i > clear_start) {
             for (u32 c = clear_start; c < i; c++) {
-                if (!eng_encode_clear(cb, &s_eng_rec[c])) return;
+                if (!eng_encode_clear(cb, &s_eng_rec[c])) {
+                    s_eng_encoding_failed = 1;
+                    return;
+                }
             }
             continue;
         }
@@ -4083,6 +4147,7 @@ static const rsx_draw_backend s_engine_backend = {
     .depth_target_create  = eng_depth_target_create,
     .depth_target_release = eng_obj_release,
     .depth_snapshot       = eng_scaled_depth_snapshot,
+    .depth_color_copy     = eng_depth_color_copy,
     .depth_readback       = eng_scaled_depth_readback,
     .color_snapshot       = eng_color_snapshot,
     .pipeline_create      = eng_pipeline_create,

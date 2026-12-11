@@ -5,7 +5,17 @@ texture reinterprets those bytes. For example, a D24S8 attachment can be read
 as A8R8G8B8 to reconstruct positions. Metal previously left the optional
 `depth_readback` callback unset, so this path sampled the existing guest bytes.
 
-The callback resolves the full depth attachment through the existing R32Float
+For compatible linear A8R8G8B8 aliases of Z24S8, the engine first uses
+`depth_color_copy`. An ordered Metal render pass packs the depth into RGBA8
+in the existing command buffer. The shader reads integer pixel coordinates,
+including when the active rectangle is shorter than its attachment. The
+result can be reused with the engine's component remap. This leaves guest
+memory dirty so other consumers still request a real readback. Set
+`PS3RECOMP_ENG_DEPTH_COLOR=0` for the CPU path, or
+`PS3RECOMP_ENG_DEPTH_COLOR_CHECK=N` to compare N copies against that path.
+Comparisons force synchronization and should be disabled for timings.
+
+The fallback callback resolves the full depth attachment through the existing R32Float
 snapshot shader, then blits the requested rectangle into a shared buffer. It
 checks command-buffer completion and errors before copying floats to the
 caller. The full-source resolve preserves offset rectangle coordinates.
@@ -31,11 +41,12 @@ clang -fobjc-arc -I include -I libs/video \
 /tmp/test_metal_depth_readback
 ```
 
-The 37 checks write nonuniform synthetic GPU depth, preserve the existing
+The 44 checks write nonuniform synthetic GPU depth, preserve the existing
 snapshot path, read full and offset rectangles with padded rows, reject invalid
 requests without output or queue changes, and reconstruct depth on the GPU
 from canonical D24S8 bytes through the actual A8R8G8B8 decoder and component
-remap. They also verify a queued clear and temporary-object cleanup. All inputs
+remap. They also compare GPU-packed bytes with the decoded guest texture,
+check cropping and reuse across a queued clear, and verify object cleanup. All inputs
 are synthetic. No window, drawable, original game program or asset is used.
 
 The existing platform-neutral draw-engine suite separately verifies the engine
@@ -50,12 +61,12 @@ The texture-to-buffer operation uses
 
 ## Encoding failure regression
 
-`test_metal_depth_readback_errors.m` runs the nominal 37 checks, then injects
+`test_metal_depth_readback_errors.m` runs the nominal 44 checks, then injects
 nil resolve and pending-clear render encoders and verifies that a completed
 command buffer does not certify skipped rendering. It also tests a clear that
 fails during the engine's preceding `submit_and_wait`, followed by a fresh
 readback submission, plus invalid pipelines and missing attachments.
-All 97 checks verify error returns, the whole output including row padding,
+All 104 checks verify error returns, the whole output including row padding,
 and temporary snapshot cleanup. Build using the command above, substituting
 this test filename.
 

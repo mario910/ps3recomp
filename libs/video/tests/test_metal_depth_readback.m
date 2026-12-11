@@ -7,6 +7,13 @@
 #include "../rsx_metal_backend.m"
 #include <math.h>
 #include <stdio.h>
+/* The standalone fixture has no host window or guest renderer. */
+float cellAvconfExt_display_gamma(void) { return 1.0f; }
+void ps3_host_get_upscaler(unsigned* filter,unsigned* sharpness) { *filter=0; *sharpness=0; }
+int ps3_host_overlay_enabled(void) { return 0; }
+void ps3_host_overlay_draw(const ps3_host_overlay_frame* frame) { (void)frame; }
+u32 rsx_draw_engine_guest_draws(void) { return 0; }
+
 static int failures, checks;
 #define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr,"FAIL %s\n",name); } } while (0)
 static const char* fixture =
@@ -75,6 +82,32 @@ int main(void)
         u8 packed[48],rgba[48];
         for(u32 y=0;y<3;y++)for(u32 x=0;x<4;x++) {double d=fmax(0.0,fmin(1.0,out[y*6+x]));u32 z=(u32)floor(d*16777215.0+.5);u8* b=packed+4*(y*4+x);b[0]=z>>16;b[1]=z>>8;b[2]=z;b[3]=0;}
         rsx_tex_layout tl; rsx_texture_layout(0xA5,4,3,&tl); rsx_texture_decode(rgba,16,packed,4,3,&tl,0);
+        /* Compare all channels against the CPU path, including .5 and
+         * depths above .5 where a float multiply would round incorrectly. */
+        CHECK(!eng_depth_color_copy(NULL,depth,5,3,0) &&
+              !eng_depth_color_copy(NULL,color,4,3,0) && !s_eng_rec_count,
+              "unsupported aliases fall back without recording");
+        u32 copy=s_engine_backend.depth_color_copy(NULL,depth,4,3,0);
+        CHECK(copy && s_eng_rec_count==1,"depth colour conversion queued");
+        eng_submit_and_wait(NULL,0);
+        u8 actual[48]={0};
+        eng_readback(NULL,copy,0,0,4,3,actual,16);
+        CHECK(!memcmp(actual,rgba,sizeof actual),"depth colour matches decoded guest bytes");
+        CHECK(eng_surface_view(NULL,copy,0xAA93,0xA5)!=0,"depth colour supports remap");
+        u32 crop=eng_depth_color_copy(NULL,depth,4,2,copy);
+        eng_submit_and_wait(NULL,0);
+        memset(actual,0,sizeof actual);
+        eng_readback(NULL,crop,0,0,4,2,actual,16);
+        CHECK(crop && crop!=copy && !memcmp(actual,rgba,32),"short clip preserves source coordinates");
+        eng_obj_release(NULL,crop);
+        eng_clear_depth_stencil(NULL,depth,3,1.0f,0);
+        CHECK(copy && eng_depth_color_copy(NULL,depth,4,3,copy)==copy,"reuse after queued clear");
+        eng_submit_and_wait(NULL,0);
+        eng_readback(NULL,copy,0,0,4,3,actual,16);
+        ok=1;
+        for(u32 i=0;i<sizeof actual;i++) ok &= actual[i]==(i%4==2?0:255);
+        CHECK(ok,"reused colour observes cleared depth with zero stencil");
+        eng_obj_release(NULL,copy);
         u32 alias=eng_texture_create(NULL,RSX_BE_FMT_R8G8B8A8,4,3,1,1,0xAA93,0xA5);
         eng_texture_upload(NULL,alias,0,0,4,3,rgba,16,0);
         MTLTextureDescriptor* td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:4 height:3 mipmapped:NO];td.usage=MTLTextureUsageRenderTarget;td.storageMode=MTLStorageModeShared;
