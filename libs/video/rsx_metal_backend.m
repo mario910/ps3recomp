@@ -69,6 +69,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ps3emu/log_first.h"
+#include "ps3emu/host_controls.h"
+
+#if !TARGET_OS_IPHONE
+@interface RSXMetalWindow : NSWindow
+@end
+
+@implementation RSXMetalWindow
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return YES; }
+@end
+#endif
 
 /* ------------------------------------------------------------------------- */
 
@@ -82,6 +93,11 @@ static int                 s_headless;
 static atomic_int          s_closed;
 #if !TARGET_OS_IPHONE
 static id                  s_window_close_observer;
+static NSRect              s_windowed_frame;
+static NSApplicationPresentationOptions s_windowed_presentation;
+static BOOL                s_fullscreen;
+static const NSWindowStyleMask s_windowed_style = NSWindowStyleMaskTitled |
+    NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
 #endif
 static int                 s_ready;
 static u32                 s_width  = 1280;
@@ -580,16 +596,40 @@ static void window_close_observer_start(NSWindow* window)
         }];
 }
 
+/* The game keeps its own render resolution. AppKit only changes where and
+ * at what size the drawable is presented. Called on the AppKit thread. */
+static void apply_window_fullscreen(BOOL fullscreen)
+{
+    if (!s_window || fullscreen == s_fullscreen) return;
+    if (fullscreen) {
+        NSScreen* screen = s_window.screen ?: [NSScreen mainScreen];
+        if (!screen) return;
+        s_windowed_frame = s_window.frame;
+        s_windowed_presentation = NSApp.presentationOptions;
+        s_window.styleMask = NSWindowStyleMaskBorderless;
+        NSApp.presentationOptions = NSApplicationPresentationAutoHideDock |
+                                    NSApplicationPresentationAutoHideMenuBar;
+        [s_window setFrame:screen.frame display:YES];
+    } else {
+        NSApp.presentationOptions = s_windowed_presentation;
+        s_window.styleMask = s_windowed_style;
+        [s_window setFrame:s_windowed_frame display:YES];
+    }
+    s_fullscreen = fullscreen;
+    [s_window makeKeyAndOrderFront:nil];
+    fprintf(stderr, "[host-controls] Metal fullscreen=%d view=%.0fx%.0f\n",
+            fullscreen, s_window.contentView.bounds.size.width, s_window.contentView.bounds.size.height);
+}
+
 static int create_window_impl(const char* title)
 {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
 
     NSRect frame = NSMakeRect(0, 0, (CGFloat)s_width, (CGFloat)s_height);
-    s_window = [[NSWindow alloc]
+    s_window = [[RSXMetalWindow alloc]
         initWithContentRect:frame
-                  styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                             NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
+                  styleMask:s_windowed_style
                     backing:NSBackingStoreBuffered
                       defer:NO];
     if (!s_window) return -1;
@@ -602,6 +642,8 @@ static int create_window_impl(const char* title)
     s_layer.device          = s_dev;
     s_layer.pixelFormat     = MTLPixelFormatBGRA8Unorm;
     s_layer.framebufferOnly = YES;
+    s_layer.contentsGravity = kCAGravityResizeAspect;
+    s_layer.backgroundColor = [NSColor blackColor].CGColor;
     s_layer.drawableSize    = CGSizeMake((CGFloat)s_width, (CGFloat)s_height);
 
     NSView* view = [s_window contentView];
@@ -610,6 +652,7 @@ static int create_window_impl(const char* title)
 
     [s_window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
+    apply_window_fullscreen(ps3_host_get_fullscreen() == 1);
     fps_start();
     return 0;
 }
@@ -3946,7 +3989,12 @@ void rsx_metal_backend_shutdown(void)
             void (^stop_window)(void) = ^{
                 if (fps_session()) fps_stop();
                 window_close_observer_stop();
-                if (s_window) { [s_window close]; s_window = nil; }
+                if (s_window) {
+                    if (s_fullscreen) NSApp.presentationOptions = s_windowed_presentation;
+                    s_fullscreen = NO;
+                    [s_window close];
+                    s_window = nil;
+                }
             };
             if ([NSThread isMainThread]) stop_window();
             else dispatch_sync(dispatch_get_main_queue(), stop_window);
@@ -3977,6 +4025,9 @@ static int pump_messages_impl(void)
 #if !TARGET_OS_IPHONE
     if (s_headless || !s_ready) return 0;
     @autoreleasepool {
+        const int fullscreen = ps3_host_get_fullscreen();
+        if (fullscreen >= 0 && !atomic_load(&s_closed))
+            apply_window_fullscreen(fullscreen != 0);
         for (;;) {
             NSEvent* ev = [NSApp nextEventMatchingMask:NSEventMaskAny
                                              untilDate:[NSDate distantPast]
