@@ -63,6 +63,28 @@ spu_lifted_entry_fn spu_workload_find(uint64_t fingerprint);
 /* As spu_workload_find, but also returns the image's indirect-branch table id. */
 spu_lifted_entry_fn spu_workload_find_img(uint64_t fingerprint, int* image_id_out);
 
+/* Register an image whose loaded bytes include an area the loading code fills
+ * in on every load: a parameter block of pointers and per-level values that
+ * the PPU writes into the program before it DMAs it into a raw SPU. Its bytes
+ * differ from load to load, so a plain fingerprint of the loaded run never
+ * repeats. `fingerprint` is FNV-1a-64 over the `size` bytes with
+ * [var_off, var_off + var_len) taken as zero -- for an image cut out of an ELF
+ * whose parameter block is zero there, simply the fingerprint of those bytes.
+ * spu_workload_find_img_masked() matches it against a run of exactly `size`
+ * bytes, whatever the area holds. */
+void spu_workload_register_img_masked(uint64_t fingerprint, spu_lifted_entry_fn fn,
+                                      int image_id, const char* name,
+                                      uint32_t size, uint32_t var_off,
+                                      uint32_t var_len);
+
+/* Look `data` (n bytes) up among the masked registrations of that size: the
+ * entry whose fingerprint matches `data` with its variable area zeroed. Writes
+ * that fingerprint to *fp_out and the image id to *image_id_out on a match;
+ * NULL when none matches. */
+spu_lifted_entry_fn spu_workload_find_img_masked(const void* data, size_t n,
+                                                 uint64_t* fp_out,
+                                                 int* image_id_out);
+
 /* Run a SPURS policy module (raw PM binary loaded at LS 0xA00) under the HLE'd
  * kernel handoff: kernel context at LS 0x100, entry ABI of
  * cellSpursModuleEntry(context, ea) with the workload's u64 data in r4.
@@ -76,6 +98,7 @@ spu_lifted_entry_fn spu_workload_find_img(uint64_t fingerprint, int* image_id_ou
 /* Retire resident policy contexts after the owning scheduler has joined. */
 void spurs_policy_release_instance(uint32_t spurs_ea);
 int spurs_policy_release_workload(uint32_t spurs_ea, uint32_t wid);
+int spurs_policy_post_snr(uint32_t spurs_ea, uint32_t spu_num, uint32_t num, uint32_t val);
 
 int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
                           const uint8_t* pm_host, uint32_t pm_size,
@@ -141,6 +164,17 @@ int spu_workload_dispatch(const uint8_t* image, uint32_t image_size,
  * waiting on PPU-side signals (running them inline deadlocks). */
 int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
                                 uint32_t args_ea);
+
+/* Reserve returns 1 for a new slot, 0 for a duplicate and -1 when full.
+ * Publish after guest initialization. Unregister returns 0 while a task is live. */
+int spu_taskset_reserve(uint32_t ea);
+void spu_taskset_publish(uint32_t ea, int version2);
+void spu_taskset_cancel(uint32_t ea);
+int spu_taskset_begin_create(uint32_t ea);
+void spu_taskset_end_create(uint32_t ea);
+/* On success, returns any Taskset2 event flag IDs for the caller to destroy. */
+int spu_taskset_unregister(uint32_t ea, uint32_t event_flags[2]);
+void spu_taskset_clear_running(uint32_t ea, uint32_t task);
 
 /* Number of currently registered lifted SPU binaries (diagnostics/tests). */
 unsigned spu_workload_count(void);

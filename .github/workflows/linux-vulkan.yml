@@ -75,10 +75,47 @@ jobs:
       # The HLSL -> SPIR-V translation cache: a repeat is served from memory,
       # PS3RECOMP_SPIRV_CACHE's files serve the next run, a damaged file is a
       # miss. Needs glslang, which configure has already checked for.
+      - name: Backend bring-up smoke test
+        run: |
+          cmake --build build --target test_vulkan_backend_smoke
+          ./build/test_vulkan_backend_smoke
+
       - name: SPIR-V translation cache test
         run: |
           cmake --build build --target test_shader_spirv
           ./build/test_shader_spirv
+
+      # Compare the actual presentation image in every mode supported by the
+      # retained Vulkan backend, with synchronization validation enabled.
+      - name: Synchronous, split and readback-disabled engine presents
+        env:
+          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+        run: |
+          cmake --build build --target test_vulkan_direct_present
+          printf 'khronos_validation.validate_core = true\nkhronos_validation.validate_sync = true\n' > vk_layer_settings.txt
+          export VK_LAYER_SETTINGS_PATH=$PWD/vk_layer_settings.txt
+          fail=0
+          for batch in 0 1; do
+            for readback in 0 1; do
+              for split in 0 1; do
+                rc=0
+                VK_DRAW_BATCH=$batch PS3RECOMP_VK_PRESENT_READBACK=$readback PS3RECOMP_TEST_VK_SPLIT_PRESENT=$split \
+                  ./build/test_vulkan_direct_present "batch$batch" "frame-$batch-$readback-$split.bin" > run.log 2>&1 || rc=$?
+                echo "::group::batch=$batch readback=$readback split=$split"
+                cat run.log
+                echo "::endgroup::"
+                if [ "$rc" -ne 0 ] || grep -qE "VUID|SYNC-HAZARD|SKIP" run.log; then
+                  echo "::error::Vulkan present failed (batch=$batch readback=$readback split=$split)"
+                  fail=1
+                fi
+                if ! cmp "frame-$batch-0-0.bin" "frame-$batch-$readback-$split.bin"; then
+                  echo "::error::Presented pixels differ (batch=$batch readback=$readback split=$split)"
+                  fail=1
+                fi
+              done
+            done
+          done
+          exit "$fail"
 
       - name: Fixed-function path (no guest programs)
         run: |
@@ -90,6 +127,15 @@ jobs:
             [ "$rc" -eq 0 ] || { echo "::error::${m:-default}: exit $rc"; fail=1; }
           done
           exit $fail
+
+      - name: Present-rate report (PS3RECOMP_VK_FPS)
+        run: |
+          ./build/ps3recomp_host --draw --frames=30 > off.log 2>&1
+          if grep -q '\[RSX FPS\]' off.log; then echo "::error::report printed while off"; exit 1; fi
+          PS3RECOMP_VK_FPS=1 ./build/ps3recomp_host --draw --frames=30 > on.log 2>&1
+          grep '\[RSX FPS\]' on.log || { cat on.log; echo "::error::no present-rate report"; exit 1; }
+          grep '\[RSX FPS\]' on.log | tail -1 | grep -Eo 'guest=[0-9.]+' | cut -d= -f2 | awk '{ exit !($1 > 0) }' \
+            || { echo "::error::no guest presents counted"; exit 1; }
 
       - name: Draw engine with guest programs, under the validation layer
         env:

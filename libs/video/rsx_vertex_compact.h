@@ -104,6 +104,8 @@ void rsx_vertex_fetch_plan_set_inline(
     const u8* data, u32 bytes);
 
 /* Decode all 16 descriptors/defaults once for a draw. */
+void rsx_vertex_fetch_default(const rsx_dispatch* rsx, u32 attr, float out[4]);
+
 void rsx_vertex_fetch_plan_init(
     rsx_vertex_fetch_plan* plan, const rsx_dispatch* rsx,
     const rsx_vertex_layout_plan* layout,

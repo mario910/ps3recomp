@@ -26,7 +26,13 @@ def function(name):
 
 functions = '\n'.join(function(name) for name in
                       ['rd_be16', 'rd_be32', 'spu_elf_image_size', 'ts_running',
-                       'ts_lock', 'ts_unlock', 'spu_taskset_task_exited'])
+                       'ts_lock', 'ts_unlock', 'spu_taskset_mark', 'taskset_slot',
+                       'spu_taskset_reserve', 'spu_taskset_publish', 'taskset_release_locked',
+                       'spu_taskset_cancel', 'spu_taskset_begin_create', 'spu_taskset_end_create',
+                       'spu_taskset_unregister',
+                       'taskset2_set_exit_locked', 'spu_taskset2_set_exit',
+                       'spu_taskset_clear_running', 'spu_taskset_task_exited',
+                       'spu_taskset_start_pending'])
 tables = source[source.index('#define TS_TRACK '):
                 source.index('static uint8_t* ts_running(')]
 fixture = (root / 'runtime/spu/tests/test_spu_taskset_elf_flags.c').read_text()

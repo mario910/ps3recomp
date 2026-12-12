@@ -77,8 +77,19 @@ void ps3_host_texture_pack_changed(void) {
 #endif
 }
 unsigned ps3_host_texture_pack_generation(void) {return (unsigned)host_load(&s_texture_pack_generation);}
+static ps3_host_read_patch_fn s_read_patch;
+void ps3_host_set_read_patch(ps3_host_read_patch_fn fn) {s_read_patch=fn;}
+ps3_host_read_patch_fn ps3_host_get_read_patch(void) {return s_read_patch;}
+/* num<<16|den in one word, so a present never sees half an update. */
+static host_atomic_int s_present_aspect;
+void ps3_host_set_present_aspect(unsigned num,unsigned den) {
+    const int valid=num&&den&&num<=0x7FFF&&den<=0xFFFF;
+    host_store(&s_present_aspect,valid?(int)(num<<16|den):0);
+}
 ps3_host_rect ps3_host_fit_rect(unsigned tw,unsigned th,unsigned sw,unsigned sh) {
     ps3_host_rect r={0,0,tw,th};
+    const unsigned aspect=(unsigned)host_load(&s_present_aspect);
+    if(aspect){sw=aspect>>16;sh=aspect&0xFFFF;}
     if(!tw||!th||!sw||!sh)return r;
     /* Compare tw/th with sw/sh in 64-bit integers: no rounding drift. */
     if((unsigned long long)tw*sh>(unsigned long long)th*sw) {
@@ -122,7 +133,16 @@ static void guest_clock_store(int64_t v){InterlockedExchange64(&s_guest_clock,v)
 #include <time.h>
 static int64_t s_guest_clock;
 static pthread_mutex_t s_pause_lock=PTHREAD_MUTEX_INITIALIZER;
-static int64_t host_counter(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (int64_t)t.tv_sec*1000000000ll+t.tv_nsec;}
+static int64_t host_counter(void)
+{
+#ifdef __APPLE__
+    return (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000000ll + t.tv_nsec;
+#endif
+}
 static int64_t host_counter_ms(void){return 1000000;}
 static int64_t guest_clock_load(void){return __atomic_load_n(&s_guest_clock,__ATOMIC_ACQUIRE);}
 static void guest_clock_store(int64_t v){__atomic_store_n(&s_guest_clock,v,__ATOMIC_RELEASE);}

@@ -22,6 +22,7 @@
  *
  * Exit code 0 = pass.
  */
+#include "../ppu_wake_fixture.h"
 #include "cellFiber.h"
 #include "../../runtime/syscalls/sys_ppu_thread.h"   /* ppu_context, ppu_thread_entry_fn */
 #include <stdint.h>

@@ -11,6 +11,7 @@
  *
  * Programs:
  *   VP  MOV o0, v0 ; MOV o1, v3 (END)      position through, colour through
+ *   VP  MOV o0, v0 ; MOV o5, v3 (END)      + user clip planes (o5.yzw, o6.yzw)
  *   FP  MOV r0, COL0 (END)                 colour out
  *   FP  MOV r0, COL0.zyxw (END)            colour out, red and blue swapped:
  *                                          what the host's --shader mode runs
@@ -34,6 +35,10 @@
 #include "../rsx_shader_msl.h"
 #include "../rsx_test_programs.h"
 #include <stdio.h>
+#ifndef _WIN32
+#include <dirent.h>
+#include <unistd.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 
@@ -90,6 +95,129 @@ static int translate(const char* what, int stage)
     return 0;
 }
 
+/* ---- the translation cache ----------------------------------------------
+ * rsx_hlsl_to_msl keeps each translation in memory and, with
+ * PS3RECOMP_MSL_CACHE=<dir>, on disk: a new process (simulated by
+ * rsx_hlsl_to_msl_cache_reset) is served from the file with the same text, a
+ * damaged file is a miss and is rewritten, and a failed translation is not
+ * kept. */
+static void check_true(const char* what, int ok)
+{
+    printf("[%s] %s\n", ok ? "PASS" : "FAIL", what);
+    if (ok) g_pass++; else g_fail++;
+}
+
+static RsxMslCacheStats cache_stats(void)
+{
+    RsxMslCacheStats s;
+    rsx_hlsl_to_msl_cache_stats(&s);
+    return s;
+}
+
+#ifndef _WIN32
+/* The one .msl file in dir, or "" when there is not exactly one. */
+static void only_msl_file(const char* dir, char* out, size_t size)
+{
+    DIR* d = opendir(dir);
+    int n = 0;
+    out[0] = 0;
+    if (!d) return;
+    struct dirent* e;
+    while ((e = readdir(d))) {
+        size_t len = strlen(e->d_name);
+        if (len > 4 && strcmp(e->d_name + len - 4, ".msl") == 0) {
+            snprintf(out, size, "%s/%s", dir, e->d_name);
+            n++;
+        }
+    }
+    closedir(d);
+    if (n != 1) out[0] = 0;
+}
+#endif
+
+static char g_msl2[65536];
+
+static void test_cache(void)
+{
+    static const char* kPS =
+        "float4 main(float4 pos : SV_Position, float4 col : COLOR0) : SV_Target0 {\n"
+        "    return col.zyxw * 0.5;\n"
+        "}\n";
+    RsxMslCacheStats s;
+    unsetenv("PS3RECOMP_MSL_CACHE");
+    rsx_hlsl_to_msl_cache_reset();
+
+    check_true("cache: first request translates",
+               rsx_hlsl_to_msl(kPS, RSX_SHADER_STAGE_FRAGMENT, g_msl, sizeof g_msl, g_log, sizeof g_log) == 0);
+    check_true("cache: the same request again",
+               rsx_hlsl_to_msl(kPS, RSX_SHADER_STAGE_FRAGMENT, g_msl2, sizeof g_msl2, g_log, sizeof g_log) == 0 &&
+               strcmp(g_msl, g_msl2) == 0);
+    s = cache_stats();
+    check_true("cache: ... from memory, translated once", s.translations == 1 && s.memory_hits == 1);
+    {
+        /* Valid as either stage: no inputs, one output. */
+        static const char* kBoth = "float4 main() : SV_Target0 { return float4(1, 0, 0, 1); }\n";
+        const int vs = rsx_hlsl_to_msl(kBoth, RSX_SHADER_STAGE_VERTEX, g_msl, sizeof g_msl, g_log, sizeof g_log);
+        const int fs = rsx_hlsl_to_msl(kBoth, RSX_SHADER_STAGE_FRAGMENT, g_msl2, sizeof g_msl2, g_log, sizeof g_log);
+        s = cache_stats();
+        check_true("cache: the same text for two stages is two entries",
+                   vs == 0 && fs == 0 && s.translations == 3 && s.memory_hits == 1 &&
+                   strcmp(g_msl, g_msl2) != 0);
+    }
+    {
+        char small[16];
+        check_true("cache: a hit larger than the buffer fails",
+                   rsx_hlsl_to_msl(kPS, RSX_SHADER_STAGE_FRAGMENT, small, sizeof small, NULL, 0) == -1);
+    }
+    const u32 before = cache_stats().translations;
+    check_true("cache: broken HLSL fails",
+               rsx_hlsl_to_msl("float4 main( {", RSX_SHADER_STAGE_FRAGMENT, g_msl2, sizeof g_msl2, g_log, sizeof g_log) != 0 &&
+               rsx_hlsl_to_msl("float4 main( {", RSX_SHADER_STAGE_FRAGMENT, g_msl2, sizeof g_msl2, g_log, sizeof g_log) != 0 &&
+               cache_stats().translations == before);
+
+#ifndef _WIN32
+    char dir[] = "/tmp/ps3recomp_msl_cache_XXXXXX";
+    if (!mkdtemp(dir)) { check_true("cache: mkdtemp", 0); return; }
+    setenv("PS3RECOMP_MSL_CACHE", dir, 1);
+    rsx_hlsl_to_msl_cache_reset();
+    check_true("cache: disk, first run translates",
+               rsx_hlsl_to_msl(kPS, RSX_SHADER_STAGE_FRAGMENT, g_msl, sizeof g_msl, g_log, sizeof g_log) == 0);
+    s = cache_stats();
+    check_true("cache: ... with the translator", s.translations == 1 && s.disk_hits == 0);
+    char path[1024];
+    only_msl_file(dir, path, sizeof path);
+    check_true("cache: ... and writes one file", path[0] != 0);
+
+    rsx_hlsl_to_msl_cache_reset();
+    check_true("cache: disk, next run",
+               rsx_hlsl_to_msl(kPS, RSX_SHADER_STAGE_FRAGMENT, g_msl2, sizeof g_msl2, g_log, sizeof g_log) == 0);
+    s = cache_stats();
+    check_true("cache: ... from the file, no translation", s.disk_hits == 1 && s.translations == 0);
+    check_true("cache: ... with the same MSL", strcmp(g_msl, g_msl2) == 0);
+
+    /* Damage the stored key: the file no longer matches the request. */
+    if (path[0]) {
+        FILE* f = fopen(path, "r+b");
+        if (f) { fseek(f, 16 * 4 + 10, SEEK_SET); fputc('#', f); fclose(f); }
+    }
+    rsx_hlsl_to_msl_cache_reset();
+    check_true("cache: damaged file",
+               rsx_hlsl_to_msl(kPS, RSX_SHADER_STAGE_FRAGMENT, g_msl2, sizeof g_msl2, g_log, sizeof g_log) == 0 &&
+               strcmp(g_msl, g_msl2) == 0);
+    s = cache_stats();
+    check_true("cache: ... is a miss, translated again", s.translations == 1 && s.disk_hits == 0);
+    rsx_hlsl_to_msl_cache_reset();
+    rsx_hlsl_to_msl(kPS, RSX_SHADER_STAGE_FRAGMENT, g_msl2, sizeof g_msl2, g_log, sizeof g_log);
+    s = cache_stats();
+    check_true("cache: ... and was rewritten", s.disk_hits == 1 && s.translations == 0);
+
+    if (path[0]) unlink(path);
+    rmdir(dir);
+    unsetenv("PS3RECOMP_MSL_CACHE");
+    rsx_hlsl_to_msl_cache_reset();
+#endif
+}
+
 int main(int argc, char** argv)
 {
     for (int i = 1; i < argc; i++)
@@ -123,10 +251,45 @@ int main(int argc, char** argv)
             check("VP MSL", g_msl, "[[attribute(0)]]");
             check("VP MSL", g_msl, "[[attribute(3)]]");
             check("VP MSL", g_msl, "[[buffer(0)]]");      /* VPConst */
-            check("VP MSL", g_msl, "[[position]]");
+            /* SPIRV-Cross may combine the position and invariant attributes. */
+            check("VP MSL", g_msl, strstr(g_msl, "[[position, invariant]]")
+                ? "[[position, invariant]]" : "[[position]]");
             check("VP MSL", g_msl, "[[user(locn0)]]");    /* COLOR0 */
             check("VP MSL", g_msl, "[[user(locn10)]]");   /* TEXCOORD7 */
         }
+    }
+
+    /* ---- user clip planes: MOV o0, v0 ; MOV o5, v3 ------------------------
+     * The distances live in o5.yzw / o6.yzw and the planes are register
+     * state (NV4097 0x1478), so they are added to the decompiled text:
+     * plane 0 ENABLE_GE keeps d >= 0, plane 1 ENABLE_LT keeps d <= 0, the
+     * rest of the vector never clips, and the varyings keep their slots. */
+    {
+        u8 vp[32];
+        rsx_test_vp_mov_out(vp +  0, 0, RSX_TEST_VP_SWZ_IDENT, 0, 0);   /* MOV o0, v0 */
+        rsx_test_vp_mov_out(vp + 16, 3, RSX_TEST_VP_SWZ_IDENT, 5, 1);   /* MOV o5, v3, END */
+        check_count("clip VP", rsx_vp_decompile(vp, sizeof vp, g_hlsl, sizeof g_hlsl), 2);
+        const int none = rsx_vp_apply_user_clip(g_hlsl, sizeof g_hlsl, 0);
+        const int small = rsx_vp_apply_user_clip(g_hlsl, strlen(g_hlsl) + 8, 2u);
+        const int two = rsx_vp_apply_user_clip(g_hlsl, sizeof g_hlsl, 2u | (1u << 2));
+        if (none == 0 && small == -1 && two == 0) { printf("[PASS] clip VP patch results\n"); g_pass++; }
+        else { printf("[FAIL] clip VP patch results %d %d %d (want 0 -1 0)\n", none, small, two); g_fail++; }
+        check("clip VP HLSL", g_hlsl, "float4 clipd0:SV_ClipDistance0;");
+        check("clip VP HLSL", g_hlsl, "Out.clipd0 = float4(o[5].y, -(o[5].z), 0.5, 0.5);");
+        check_absent("clip VP HLSL", g_hlsl, "SV_ClipDistance1");
+        if (translate("clip VP", RSX_SHADER_STAGE_VERTEX) == 0) {
+            check("clip VP MSL", g_msl, "[[clip_distance]]");
+            check("clip VP MSL", g_msl, "[[user(locn0)]]");    /* COLOR0 */
+            check("clip VP MSL", g_msl, "[[user(locn10)]]");   /* TEXCOORD7 */
+        }
+        /* Plane 5 (o6.w) adds the second vector. */
+        check_count("clip VP 6", rsx_vp_decompile(vp, sizeof vp, g_hlsl, sizeof g_hlsl), 2);
+        if (rsx_vp_apply_user_clip(g_hlsl, sizeof g_hlsl, 2u << 10) == 0) { printf("[PASS] clip VP 6 patch\n"); g_pass++; }
+        else { printf("[FAIL] clip VP 6 patch\n"); g_fail++; }
+        check("clip VP 6 HLSL", g_hlsl, "float2 clipd1:SV_ClipDistance1;");
+        check("clip VP 6 HLSL", g_hlsl, "Out.clipd1 = float2(0.5, o[6].w);");
+        if (translate("clip VP 6", RSX_SHADER_STAGE_VERTEX) == 0)
+            check("clip VP 6 MSL", g_msl, "[[clip_distance]]");
     }
 
     /* ---- fragment program: MOV r0, COL0 ---------------------------------- */
@@ -445,6 +608,7 @@ int main(int argc, char** argv)
         }
     }
 
+    test_cache();
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

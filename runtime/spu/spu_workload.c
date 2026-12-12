@@ -139,7 +139,12 @@ static int job_fp_guard(const uint8_t* image, uint32_t size)
         const char* e = getenv("SPU_JOB_FP_GUARD");
         s_fp_guard_mode = !(e && e[0] == '0');
     }
-    if (!s_fp_guard_mode) return -1;
+    if (!s_fp_guard_mode || !vm_base) return -1;
+    /* Host buffers can share pages with writable program state. */
+    const uintptr_t start = (uintptr_t)image;
+    const uintptr_t base = (uintptr_t)vm_base;
+    const uint64_t limit = UINT64_C(1) << 32;
+    if (start < base || (uint64_t)(start - base) > limit - size) return -1;
     if (!s_fp_page_mask) {
         /* The protection unit is the host page (16 KB on some arm64 kernels),
          * so the range a fault is matched against must be the same. */
@@ -228,6 +233,7 @@ typedef struct {
     spu_lifted_entry_fn fn;
     int                 image_id;
     const char*         name;
+    uint32_t size, var_off, var_len;
 } spu_workload_entry;
 
 static spu_workload_entry s_registry[SPU_WORKLOAD_MAX];
@@ -286,6 +292,51 @@ spu_lifted_entry_fn spu_workload_find_img(uint64_t fingerprint, int* image_id_ou
             if (image_id_out) *image_id_out = s_registry[i].image_id;
             return s_registry[i].fn;
         }
+    if (image_id_out) *image_id_out = 0;
+    return NULL;
+}
+
+void spu_workload_register_img_masked(uint64_t fingerprint, spu_lifted_entry_fn fn,
+                                      int image_id, const char* name,
+                                      uint32_t size, uint32_t var_off,
+                                      uint32_t var_len)
+{
+    if (!fn || !size || !var_len || var_off > size || var_len > size - var_off) {
+        fprintf(stderr, "[spu_workload] bad masked registration '%s' "
+                        "(size 0x%X, area 0x%X+0x%X)\n",
+                name ? name : "?", size, var_off, var_len);
+        return;
+    }
+    spu_workload_register_img(fingerprint, fn, image_id, name);
+    for (unsigned i = 0; i < s_registry_count; i++)
+        if (s_registry[i].fp == fingerprint) {
+            s_registry[i].size    = size;
+            s_registry[i].var_off = var_off;
+            s_registry[i].var_len = var_len;
+            return;
+        }
+}
+
+spu_lifted_entry_fn spu_workload_find_img_masked(const void* data, size_t n,
+                                                 uint64_t* fp_out,
+                                                 int* image_id_out)
+{
+    const uint8_t* p = (const uint8_t*)data;
+    for (unsigned i = 0; i < s_registry_count; i++) {
+        const spu_workload_entry* e = &s_registry[i];
+        if (!e->var_len || e->size != n) continue;
+        /* spu_workload_fingerprint() with the variable area read as zero. */
+        uint64_t h = 1469598103934665603ULL;
+        for (size_t k = 0; k < n; k++) {
+            const uint8_t b = (k - e->var_off < e->var_len) ? 0 : p[k];
+            h ^= b;
+            h *= 1099511628211ULL;
+        }
+        if (h != e->fp) continue;
+        if (fp_out) *fp_out = h;
+        if (image_id_out) *image_id_out = e->image_id;
+        return e->fn;
+    }
     if (image_id_out) *image_id_out = 0;
     return NULL;
 }
@@ -381,6 +432,39 @@ size_t spu_elf_image_size(const uint8_t* image, size_t max_avail)
 
 /* ---- dispatch ---------------------------------------------------------- */
 
+/* A missed program cannot wake any guest code waiting for it. */
+static void spu_workload_report_miss(const char* path, uint64_t fp, uint32_t size,
+                                     uint32_t owner_ea)
+{
+    static uint64_t seen[64];
+    static unsigned seen_count;
+    static SRWLOCK lock = SRWLOCK_INIT;
+    int first = 1;
+    AcquireSRWLockExclusive(&lock);
+    for (unsigned i = 0; i < seen_count; i++) {
+        if (seen[i] == fp) {
+            first = 0;
+            break;
+        }
+    }
+    if (first) {
+        if (seen_count < sizeof(seen) / sizeof(seen[0])) seen[seen_count++] = fp;
+        else first = 0;
+    }
+    ReleaseSRWLockExclusive(&lock);
+
+    const char* fatal = getenv("SPU_MISS_FATAL");
+    const int abort_on_miss = fatal && fatal[0] == '1';
+    if (!first && !abort_on_miss) return;
+    fprintf(stderr,
+        "[spu_workload] ERROR: %s dispatch of an SPU program with no lifted image "
+        "(fp=0x%016llX size=%u owner=0x%08X): the program is DROPPED. "
+        "Lift and register this image. SPU_MISS_FATAL=1 aborts.\n",
+        path, (unsigned long long)fp, size, owner_ea);
+    fflush(stderr);
+    if (abort_on_miss) abort();
+}
+
 int spu_workload_dispatch(const uint8_t* image, uint32_t image_size,
                           uint32_t args_ea)
 {
@@ -396,6 +480,7 @@ int spu_workload_dispatch(const uint8_t* image, uint32_t image_size,
             "[spu_workload] dispatch MISS fp=0x%016llX size=%u "
             "(no lifted SPU binary registered for this image)\n",
             (unsigned long long)fp, image_size);
+        spu_workload_report_miss("sync", fp, image_size, args_ea);
         return 0;
     }
 
@@ -556,7 +641,14 @@ static spu_ts_ls_slot* ts_ls_get(uint32_t taskset_ea, uint32_t taskid)
  * Taskset layout: bitsets of 16 bytes at +0x10 ready, +0x20 pending,
  * +0x30 enabled (task 0 = MSB of byte 0); task_info[t] at +0x80 + 0x30*t with
  * the ELF EA at +0x14 and the context save EA at +0x1C. */
-#define TS_TRACK 8
+#define TS_TRACK 32
+static struct {
+    uint32_t ea;
+    uint32_t published_ea;
+    int version2;
+    unsigned creating_tasks;
+} s_tasksets[TS_TRACK];
+static unsigned s_taskset_limit;
 static struct { uint32_t ea; uint8_t running[16]; } s_ts_run[TS_TRACK];
 static volatile LONG s_ts_lock;
 static _Thread_local int s_ts_held;   /* this thread holds s_ts_lock */
@@ -592,21 +684,114 @@ void spu_taskset_mark_running(uint32_t taskset_ea, uint32_t t)
      * it when a task exits; nothing here did, so a task that joins its workers
      * (Havok's master SPU task does) retried forever and the PPU waited on it.
      * Only Taskset2s have the array -- a v1 taskset ends at 0x1900. */
-static uint32_t s_ts2[16]; static int s_n_ts2;
-void spu_taskset2_register(uint32_t ea)
+/* Mutations and scheduler handoff use ts_lock. The frequent SPU notification
+ * path first checks published addresses without taking the lock. */
+static int taskset_slot(uint32_t ea)
 {
-    for (int i = 0; i < s_n_ts2; i++) if (s_ts2[i] == ea) return;
-    if (s_n_ts2 < 16) s_ts2[s_n_ts2++] = ea;
+    if (!ea) return -1;
+    for (unsigned i = 0; i < s_taskset_limit; ++i)
+        if (s_tasksets[i].ea == ea) return (int)i;
+    return -1;
 }
-static int spu_taskset_is_v2(uint32_t ea)
+
+int spu_taskset_reserve(uint32_t ea)
 {
-    for (int i = 0; i < s_n_ts2; i++) if (s_ts2[i] == ea) return 1;
-    return 0;
+    if (!ea) return 0;
+    ts_lock();
+    if (taskset_slot(ea) >= 0) { ts_unlock(); return 0; }
+    for (unsigned i = 0; i < TS_TRACK; ++i) {
+        if (s_tasksets[i].ea) continue;
+        s_tasksets[i].ea = ea;
+        if (i == s_taskset_limit)
+            __atomic_store_n(&s_taskset_limit, i + 1, __ATOMIC_RELEASE);
+        ts_unlock();
+        return 1;
+    }
+    ts_unlock();
+    return -1;
 }
-void spu_taskset2_set_exit(uint32_t taskset_ea, uint32_t task, int exited, uint32_t code)
+
+void spu_taskset_publish(uint32_t ea, int version2)
+{
+    ts_lock();
+    const int slot = taskset_slot(ea);
+    if (slot >= 0) {
+        s_tasksets[slot].version2 = version2;
+        __atomic_store_n(&s_tasksets[slot].published_ea, ea, __ATOMIC_RELEASE);
+    }
+    ts_unlock();
+}
+
+static void taskset_release_locked(int slot)
+{
+    __atomic_store_n(&s_tasksets[slot].published_ea, 0, __ATOMIC_RELEASE);
+    s_tasksets[slot].ea = 0;
+    s_tasksets[slot].version2 = 0;
+    unsigned limit = s_taskset_limit;
+    while (limit && !s_tasksets[limit - 1].ea) --limit;
+    __atomic_store_n(&s_taskset_limit, limit, __ATOMIC_RELEASE);
+}
+
+void spu_taskset_cancel(uint32_t ea)
+{
+    ts_lock();
+    const int slot = taskset_slot(ea);
+    if (slot >= 0 && !s_tasksets[slot].published_ea)
+        taskset_release_locked(slot);
+    ts_unlock();
+}
+
+int spu_taskset_begin_create(uint32_t ea)
+{
+    ts_lock();
+    const int slot = taskset_slot(ea);
+    const int live = slot >= 0 && s_tasksets[slot].published_ea != 0;
+    if (live) ++s_tasksets[slot].creating_tasks;
+    ts_unlock();
+    return live;
+}
+
+void spu_taskset_end_create(uint32_t ea)
+{
+    ts_lock();
+    const int slot = taskset_slot(ea);
+    if (slot >= 0 && s_tasksets[slot].creating_tasks) --s_tasksets[slot].creating_tasks;
+    ts_unlock();
+}
+
+int spu_taskset_unregister(uint32_t ea, uint32_t event_flags[2])
+{
+    ts_lock();
+    const int slot = taskset_slot(ea);
+    if (slot >= 0 && (!s_tasksets[slot].published_ea || s_tasksets[slot].creating_tasks)) {
+        ts_unlock();
+        return 0;
+    }
+    for (unsigned i = 0; i < TS_TRACK; ++i) {
+        if (s_ts_run[i].ea != ea) continue;
+        for (unsigned byte = 0; byte < sizeof(s_ts_run[i].running); ++byte) {
+            if (s_ts_run[i].running[byte]) { ts_unlock(); return 0; }
+        }
+        s_ts_run[i].ea = 0;
+        break;
+    }
+    if (slot >= 0) {
+        if (event_flags && s_tasksets[slot].version2) {
+            extern uint8_t* vm_base;
+            event_flags[0] = rd_be32(vm_base + ea + 0x1898);
+            event_flags[1] = rd_be32(vm_base + ea + 0x189C);
+        }
+        taskset_release_locked(slot);
+    }
+    ts_unlock();
+    return 1;
+}
+
+static void taskset2_set_exit_locked(uint32_t taskset_ea, uint32_t task, int exited, uint32_t code)
 {
     extern uint8_t* vm_base;
-    if (task >= 128 || !spu_taskset_is_v2(taskset_ea)) return;
+    const int slot = taskset_slot(taskset_ea);
+    if (task >= 128 || slot < 0 || !s_tasksets[slot].version2) return;
     extern void spu_lockline_lock(void); extern void spu_lockline_unlock(void);
     extern void spu_coh_notify_write(uint32_t);
     const uint32_t ea = taskset_ea + 0x1980 + 16u * task;
@@ -621,16 +806,33 @@ void spu_taskset2_set_exit(uint32_t taskset_ea, uint32_t task, int exited, uint3
     spu_lockline_unlock();
 }
 
+void spu_taskset2_set_exit(uint32_t taskset_ea, uint32_t task, int exited, uint32_t code)
+{
+    ts_lock();
+    taskset2_set_exit_locked(taskset_ea, task, exited, code);
+    ts_unlock();
+}
+
+void spu_taskset_clear_running(uint32_t taskset_ea, uint32_t task)
+{
+    spu_taskset_mark(taskset_ea, task, 0);
+}
+
 static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)
 {
     extern uint8_t* vm_base;
     extern uint32_t g_ydkj_real_taskset_ea, g_ydkj_real_taskid;
     extern void spu_lockline_lock(void); extern void spu_lockline_unlock(void);
     extern void spu_coh_notify_write(uint32_t);
-    ts_lock(); s_ts_held = 1;
+    ts_lock();
+    if (done_task == UINT32_MAX) {
+        const int slot = taskset_slot(taskset_ea);
+        if (slot < 0 || !s_tasksets[slot].published_ea) { ts_unlock(); return; }
+    }
+    s_ts_held = 1;
     uint8_t* ts = vm_base + taskset_ea;
     uint8_t* run = ts_running(taskset_ea);
-    if (done_task < 128) spu_taskset2_set_exit(taskset_ea, done_task, 1, 0);
+    if (done_task < 128) taskset2_set_exit_locked(taskset_ea, done_task, 1, 0);
     /* The ready/pending/enabled bitsets share the taskset's first line with the
      * SPU task library (GETLLAR/PUTLLC) and with cellSpursCreateTask, which
      * update them under the lock-line lock. Update them under the same lock,
@@ -675,7 +877,8 @@ static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)
         if(async_log_message(0,64))fprintf(stderr, "[taskset] start task %u of taskset 0x%08X elf=0x%08X "
                         "(after task %u exited)\n", start_t[i], taskset_ea, start_elf[i], done_task);
         g_ydkj_real_taskset_ea = taskset_ea; g_ydkj_real_taskid = start_t[i];
-        spu_workload_dispatch_async(vm_base + start_elf[i], (uint32_t)start_sz[i], start_ctx[i]);
+        if (!spu_workload_dispatch_async(vm_base + start_elf[i], (uint32_t)start_sz[i], start_ctx[i]))
+            run[start_t[i] / 8] &= (uint8_t)~(0x80u >> (start_t[i] & 7));
     }
     s_ts_held = 0; ts_unlock();
 }
@@ -724,6 +927,7 @@ static void spu_async_run(spu_async_job* j)
         if (!loaded)
             fprintf(stderr, "[spu_workload] async image=%d ELF LOAD FAILED\n",
                     j->image_id), fflush(stderr);
+        if (!loaded) spu_taskset_clear_running(j->taskset_ea, j->taskid);
         if (loaded) {
             /* YDKJ_CRI_POLICY (cri build experiment): the cri SPU task
              * (image 22) calls the SPURS task-API via a jump table at LS 0x2700
@@ -765,6 +969,7 @@ static void spu_async_run(spu_async_job* j)
                                                      j->args_ea, 23, 1, j->have_r3 ? j->r3 : 0, 0);
                 fprintf(stderr, "[cri] taskset policy RETURNED rc=%d\n", prc);
                 fflush(stderr);
+                spu_taskset_clear_running(j->taskset_ea, j->taskid);
                 free(ls); free(j); return;
             }
             /* YDKJ HLE cri-task path (image 22, cri_mpvps3spurs.elf): the real
@@ -1043,6 +1248,7 @@ static void spu_async_run(spu_async_job* j)
         pthread_mutex_unlock(&ts_slot->lock);
 #endif
     }
+    if (!ls) spu_taskset_clear_running(j->taskset_ea, j->taskid);
     free(j);
 }
 
@@ -1063,7 +1269,7 @@ static DWORD WINAPI spu_async_thread(LPVOID p) {
 #else
 static void* spu_async_thread(void* p)
 {
-    ps3_thread_name(GetCurrentThread(), "SPU workload");    /* pthread_create'd: names itself */
+    ps3_set_thread_name(GetCurrentThread(), "SPU workload");    /* pthread_create'd: names itself */
     spu_async_run((spu_async_job*)p);
     return NULL;
 }
@@ -1095,6 +1301,7 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
           if (++miss_n <= 32 || miss_n % 100000 == 0)
             fprintf(stderr, "[spurs-job] dispatch MISS fp=0x%016llX size=%u job=0x%08X (#%llu)\n",
                     (unsigned long long)fp, image_size, job_ea, miss_n); }
+        spu_workload_report_miss("SPURS job", fp, image_size, job_ea);
         /* SPU_DUMP_MISS=<dir>: write the unrecognised image out so it can be
          * lifted and registered. SPURS job binaries are raw code+data blobs
          * the title loads from its own data files -- unlike sys_spu_image
@@ -1173,6 +1380,7 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
  * The bitset is guest state (SPU-visible); the host lock/condvar exist only
  * to block and wake the task's host thread. */
 #include "../../libs/spurs/spurs_taskset.h"
+#include "spu_coherency.h"
 
 #ifdef _WIN32
 static SRWLOCK            s_sig_lock = SRWLOCK_INIT;
@@ -1325,21 +1533,28 @@ static void spu_signalled_update(uint32_t taskset_ea, uint32_t taskId, int set)
     spu_lockline_unlock();
 }
 
-/* Deliver a signal to a task (callable from any PPU/host thread). */
-void spu_taskset_signal_task(uint32_t taskset_ea, uint32_t taskId)
+/* Coherent guest writes call this while holding the lock-line lock. */
+static void spu_taskset_wake_written(void* opaque)
 {
-    if (!taskset_ea || taskId >= 128) return;
+    (void)opaque;
 #ifdef _WIN32
     AcquireSRWLockExclusive(&s_sig_lock);
-    spu_signalled_update(taskset_ea, taskId, 1);
     WakeAllConditionVariable(&s_sig_cv);
     ReleaseSRWLockExclusive(&s_sig_lock);
 #else
     pthread_mutex_lock(&s_sig_lock);
-    spu_signalled_update(taskset_ea, taskId, 1);
     pthread_cond_broadcast(&s_sig_cv);
     pthread_mutex_unlock(&s_sig_lock);
 #endif
+}
+
+/* Deliver a signal to a task (callable from any PPU/host thread). */
+void spu_taskset_signal_task(uint32_t taskset_ea, uint32_t taskId)
+{
+    if (!taskset_ea || taskId >= 128) return;
+    /* Watch callbacks acquire s_sig_lock under the lock-line lock. */
+    spu_signalled_update(taskset_ea, taskId, 1);
+    spu_taskset_wake_written(NULL);
     { static int _n = 0; if (PS3_LOG_FIRST(_n, 24))
         fprintf(stderr, "[spu_workload] signal task %u (taskset 0x%08X)\n",
                 taskId, taskset_ea); fflush(stderr); }
@@ -1380,6 +1595,16 @@ void spu_taskset_signal_task(uint32_t taskset_ea, uint32_t taskId)
  * re-checks. */
 void spu_taskset_line_committed(uint32_t line)
 {
+    /* A commit to a taskset's first line (its bitsets) may have created a
+     * task: start whatever is enabled, ready or pending, and not running. */
+    {
+        const unsigned n = __atomic_load_n(&s_taskset_limit, __ATOMIC_ACQUIRE);
+        for (unsigned i = 0; line && i < n; ++i)
+            if (__atomic_load_n(&s_tasksets[i].published_ea, __ATOMIC_ACQUIRE) == line) {
+                spu_taskset_start_pending(line);
+                break;
+            }
+    }
     for (int i = 0; i < SPU_PARKED_MAX; i++) {
         const uint64_t k = s_parked[i];
         if (!k || (((uint32_t)(k >> 32) + CSTS_SIGNALLED) & ~127u) != line) continue;
@@ -1455,6 +1680,10 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
     /* Release the global SPU-serial lock while parked so another SPU task can
      * run (and possibly signal us); re-acquired before returning to resume. */
     spu_serial_release();
+    spu_coh_watch watch;
+    spu_lockline_lock();
+    spu_coh_watch_add(&watch, taskset_ea + CSTS_SIGNALLED, spu_taskset_wake_written, NULL);
+    spu_lockline_unlock();
 #ifdef _WIN32
     AcquireSRWLockExclusive(&s_sig_lock);
     while (!spurs_bitset_test(taskset_ea + CSTS_SIGNALLED, taskId)) {
@@ -1466,7 +1695,6 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
             if (drain && secs >= drain) { drained = 1; break; }
         }
     }
-    if (!drained) spu_signalled_update(taskset_ea, taskId, 0);
     ReleaseSRWLockExclusive(&s_sig_lock);
 #else
     pthread_mutex_lock(&s_sig_lock);
@@ -1480,9 +1708,12 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
             if (drain && secs >= drain) { drained = 1; break; }
         }
     }
-    if (!drained) spu_signalled_update(taskset_ea, taskId, 0);
     pthread_mutex_unlock(&s_sig_lock);
 #endif
+    spu_lockline_lock();
+    spu_coh_watch_remove(&watch);
+    spu_lockline_unlock();
+    if (!drained) spu_signalled_update(taskset_ea, taskId, 0);
     if (drained) { static int _d = 0; if (PS3_LOG_FIRST(_d, 24))
         fprintf(stderr, "[spu_workload] task %u (taskset 0x%08X) WS_DRAIN resume "
                 "after %us (no signal)\n", taskId, taskset_ea, secs); fflush(stderr); }
@@ -1526,6 +1757,7 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
           } }
         fprintf(stderr, "[spu_workload] async dispatch MISS fp=0x%016llX size=%u\n",
                 (unsigned long long)fp, image_size);
+        spu_workload_report_miss("async task", fp, image_size, args_ea);
         return 0;
     }
 
@@ -1594,7 +1826,7 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
     HANDLE th = CreateThread(NULL, 256u << 20, spu_async_thread, j,
                              STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (!th) { free(j); return 0; }
-    ps3_thread_name(th, "SPU workload");
+    ps3_set_thread_name(th, "SPU workload");
     CloseHandle(th);   /* detached */
 #else
     /* Same 256 MB reservation, for the same reason: pthread stacks are
