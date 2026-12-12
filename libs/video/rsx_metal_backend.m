@@ -4013,8 +4013,11 @@ static void eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
  * load action, which would clear the whole attachment. */
 static void eng_clear_rect_into(EngRecord* r, u32 x, u32 y, u32 w, u32 h)
 {
-    r->sc[0] = x; r->sc[1] = y;
-    r->sc[2] = w; r->sc[3] = h;
+    /* Clear rectangles use the same guest pixel grid as draw scissors.
+     * Scale the edges independently so adjoining rectangles stay aligned. */
+    const u32 x0 = scale_edge(x), y0 = scale_edge(y);
+    r->sc[0] = x0; r->sc[1] = y0;
+    r->sc[2] = scale_edge(x + w) - x0; r->sc[3] = scale_edge(y + h) - y0;
 }
 
 static void eng_clear_color_rect(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h, const float rgba[4])
