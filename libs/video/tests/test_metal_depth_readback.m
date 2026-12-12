@@ -60,16 +60,6 @@ int main(void)
         float baseline[12]={0}; [eng_obj(snap) getBytes:baseline bytesPerRow:16 fromRegion:MTLRegionMake2D(0,0,4,3) mipmapLevel:0];
         int baseline_ok=1; for (u32 y=0;y<3;y++) for(u32 x=0;x<4;x++) baseline_ok &= fabsf(baseline[y*4+x]-expected(x,y))<1e-6;
         CHECK(baseline_ok,"existing depth snapshot preserves nonuniform source"); eng_obj_release(NULL,snap);
-        u32 crop=eng_depth_snapshot(NULL,depth,2,2);
-        eng_submit_and_wait(NULL,0);
-        CHECK(crop && [eng_obj(crop) width]==2 && [eng_obj(crop) height]==2,"cropped snapshot size");
-        float cropped[4]={0};
-        if (crop) {
-            [eng_obj(crop) getBytes:cropped bytesPerRow:8 fromRegion:MTLRegionMake2D(0,0,2,2) mipmapLevel:0];
-            eng_obj_release(NULL,crop);
-        }
-        CHECK(fabsf(cropped[0]-expected(0,0))<1e-6 && fabsf(cropped[1]-expected(1,0))<1e-6 &&
-              fabsf(cropped[2]-expected(0,1))<1e-6 && fabsf(cropped[3]-expected(1,1))<1e-6,"cropped snapshot keeps top-left texels");
         /* A smaller snapshot is the top-left region 1:1, not the whole target
          * scaled down: a texture smaller than its canvas-sized zeta. */
         u32 crop=eng_depth_snapshot(NULL,depth,2,2); eng_submit_and_wait(NULL,0);
@@ -112,12 +102,12 @@ int main(void)
         eng_readback(NULL,copy,0,0,4,3,actual,16);
         CHECK(!memcmp(actual,rgba,sizeof actual),"depth colour matches decoded guest bytes");
         CHECK(eng_surface_view(NULL,copy,0xAA93,0xA5)!=0,"depth colour supports remap");
-        u32 crop=eng_depth_color_copy(NULL,depth,4,2,copy);
+        u32 colour_crop=eng_depth_color_copy(NULL,depth,4,2,copy);
         eng_submit_and_wait(NULL,0);
         memset(actual,0,sizeof actual);
-        eng_readback(NULL,crop,0,0,4,2,actual,16);
-        CHECK(crop && crop!=copy && !memcmp(actual,rgba,32),"short clip preserves source coordinates");
-        eng_obj_release(NULL,crop);
+        eng_readback(NULL,colour_crop,0,0,4,2,actual,16);
+        CHECK(colour_crop && colour_crop!=copy && !memcmp(actual,rgba,32),"short clip preserves source coordinates");
+        eng_obj_release(NULL,colour_crop);
         eng_clear_depth_stencil(NULL,depth,3,1.0f,0);
         CHECK(copy && eng_depth_color_copy(NULL,depth,4,3,copy)==copy,"reuse after queued clear");
         eng_submit_and_wait(NULL,0);
